@@ -1,4 +1,4 @@
-"""Frozen-image-feature heads. All predictions use only observations at or before t."""
+"""Image-feature heads for both stages; predictions use observations at or before t."""
 from __future__ import annotations
 
 import torch
