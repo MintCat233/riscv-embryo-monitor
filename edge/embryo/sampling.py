@@ -90,13 +90,18 @@ def assign_dates(rows, config):
     return assignment
 
 
-def build_windows(rows, config):
+def build_windows(rows, config, external_split=None):
     """Eligibility uses all configured comparison grids, including single-frame.
 
     Every model therefore has identical target IDs for a common configuration.
     UNKNOWN/BOOM can be past imagery, but only NORMAL/NODAL are target labels.
+    external_split="test" explicitly evaluates external records without assigning
+    them through the checkpoint's development dates. Identity overlap checks are
+    the caller's responsibility; a shared date does not establish shared images.
     """
-    assignment = assign_dates(rows, config)
+    if external_split not in (None, "test"):
+        raise ValueError("external_split must be None or 'test'")
+    assignment = assign_dates(rows, config) if external_split is None else {}
     groups = defaultdict(list)
     for index, row in enumerate(rows):
         groups[row["track_id"]].append(index)
@@ -121,7 +126,7 @@ def build_windows(rows, config):
             if label not in (0, 1):
                 continue
             date = date_of(row)
-            split = assignment.get(date, "excluded")
+            split = external_split if external_split is not None else assignment.get(date, "excluded")
             key = f"{split}/{date}/{label}"
             counts[key] += 1
             if split == "excluded":
