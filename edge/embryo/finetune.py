@@ -30,6 +30,7 @@ from .features import MOBILENET_V2_SHA256, PREPROCESS
 from .metrics import grouped_metrics
 from .models import build_model
 from .sampling import build_windows, collate
+from .augmentation import POLICY as AUGMENTATION_POLICY, sequence_mild
 
 
 PURPOSE = "partial_finetune_training"
@@ -37,6 +38,7 @@ DEFAULT_FINETUNE_CONFIG = {
     "epochs": 5, "batch_size": 8, "backbone_lr": 0.00001,
     "head_lr": 0.0001, "unfreeze_from": 14, "patience": 3,
     "weight_decay": 0.0001, "gradient_clip": 5.0, "cpu_threads": 4,
+    "augmentation": "none", "label_smoothing": 0.0,
 }
 
 
@@ -56,6 +58,11 @@ def normalized_finetune_config(config=None):
             raise ValueError(f"{key} must be positive and finite")
     if not math.isfinite(result["weight_decay"]) or result["weight_decay"] < 0:
         raise ValueError("weight_decay must be nonnegative and finite")
+    if result["augmentation"] not in ("none", "sequence_mild"):
+        raise ValueError("augmentation must be none or sequence_mild")
+    epsilon = result["label_smoothing"]
+    if isinstance(epsilon, bool) or not isinstance(epsilon, (int, float)) or not math.isfinite(epsilon) or not 0 <= epsilon < 1:
+        raise ValueError("label_smoothing must be finite and in [0,1)")
     return result
 
 
@@ -97,13 +104,15 @@ def _training_mode(backbone, unfreeze_from):
             module.eval()
 
 
-def normalize_pixels(pixels, device):
+def normalize_pixels(pixels, device, groups=None, generator=None):
     """The cached pixels already have the official resize and center crop."""
     if pixels.dtype != np.uint8 or pixels.ndim != 4 or pixels.shape[1:] != (224, 224, 3):
         raise ValueError("Expected uint8 images shaped [N,224,224,3]")
     # Advanced indexing/copy here is bounded by a minibatch, never the full cache.
     result = torch.from_numpy(np.array(pixels, copy=True)).permute(0, 3, 1, 2)
     result = result.to(device=device, dtype=torch.float32).div_(255.0)
+    if groups is not None:
+        result = sequence_mild(result, groups, generator)
     mean = torch.tensor(PREPROCESS["mean"], device=device)[None, :, None, None]
     std = torch.tensor(PREPROCESS["std"], device=device)[None, :, None, None]
     return result.sub_(mean).div_(std)
@@ -119,7 +128,7 @@ class _RowIds:
 
 
 def forward_images(backbone, head, pixels, samples, config, device,
-                   history_dropout=0.0, generator=None):
+                   history_dropout=0.0, generator=None, augmentation="none"):
     """Encode distinct retained images, then reuse the frozen stage's head API."""
     ids, current, metadata, mask, labels = collate(
         _RowIds(len(pixels)), samples, "cpu", config["frames"], history_dropout, generator,
@@ -131,7 +140,19 @@ def forward_images(backbone, head, pixels, samples, config, device,
         image_mask[torch.arange(len(samples)), mask.sum(1) - 1] = True
     selected = ids[:, :, 0][image_mask].long().numpy()
     unique, inverse = np.unique(selected, return_inverse=True)
-    encoded = backbone(normalize_pixels(pixels[unique], device))
+    groups = None
+    if augmentation == "sequence_mild":
+        owners = {}
+        for sample, row_ids, retained in zip(samples, ids[:, :, 0], image_mask):
+            for index in row_ids[retained].long().tolist():
+                track = sample["track_id"]
+                if index in owners and owners[index] != track:
+                    raise ValueError("A cached crop cannot belong to different tracks")
+                owners[index] = track
+        groups = [owners[int(index)] for index in unique]
+    elif augmentation != "none":
+        raise ValueError(f"Unknown augmentation: {augmentation}")
+    encoded = backbone(normalize_pixels(pixels[unique], device, groups, generator))
     if encoded.shape != (len(unique), config["feature_dim"]):
         raise ValueError("Backbone returned an incompatible feature shape")
     positions = image_mask.flatten().nonzero().flatten().to(device)
@@ -217,17 +238,20 @@ def _load_training_data(cache_dir, image_cache_dir, config, mappings):
 
 def finetune(cache_dir, image_cache_dir, initial_checkpoint, output_dir, weights_path,
              config=None, device="auto", resume=None):
-    """Continue a trained frozen head with a newly trainable MobileNetV2 tail."""
+    """Start a new optimization stage from a frozen or self-contained fine-tuned model."""
     device = resolve_device(device)
-    initial = _checkpoint_read(initial_checkpoint)
-    if initial["epoch"] < 1:
+    header = torch.load(initial_checkpoint, map_location="cpu", weights_only=True)
+    warm_start = header.get("purpose") == PURPOSE
+    initial = _read_finetuned(initial_checkpoint) if warm_start else _checkpoint_read(initial_checkpoint)
+    del header
+    if initial["epoch"] < 1 and not warm_start:
         raise ValueError("Fine tuning requires a frozen checkpoint with a completed training epoch")
     base = normalized_config(initial["config"])
     if base["model"] == "time_only":
         raise ValueError("time_only has no image backbone to fine-tune")
     source = initial.get("cache_provenance", {}).get("provenance", {})
     if source.get("weights_sha256") != MOBILENET_V2_SHA256 or source.get("preprocess") != PREPROCESS:
-        raise ValueError("Frozen checkpoint has incompatible backbone weights or preprocessing")
+        raise ValueError("Initial checkpoint has incompatible backbone weights or preprocessing")
     saved = _read_finetuned(resume) if resume else None
     tuning = normalized_finetune_config({
         **(saved["finetune_config"] if saved else {}), **(config or {}),
@@ -242,7 +266,9 @@ def finetune(cache_dir, image_cache_dir, initial_checkpoint, output_dir, weights
         pixel_fingerprint = _pixels_fingerprint(pixel_metadata)
         window_hash = _windows_fingerprint(samples)
         if initial["cache_fingerprint"] != fingerprint or initial["windows_sha256"] != window_hash:
-            raise ValueError("Frozen checkpoint cache, split or selected frames differ from fine-tuning inputs")
+            raise ValueError("Initial checkpoint cache, split or selected frames differ from fine-tuning inputs")
+        if warm_start and initial["pixels_fingerprint"] != pixel_fingerprint:
+            raise ValueError("Initial fine-tuned checkpoint image cache changed")
         train_samples = _validate_split(samples, "train")
         validation = _validate_split(samples, "validation")
         output = Path(output_dir)
@@ -257,10 +283,10 @@ def finetune(cache_dir, image_cache_dir, initial_checkpoint, output_dir, weights
                     saved["pixels_fingerprint"] != pixel_fingerprint or
                     saved["windows_sha256"] != window_hash or
                     saved["initial_checkpoint_sha256"] != source_sha):
-                raise ValueError("Resume data or initial frozen checkpoint changed")
+                raise ValueError("Resume data or initial checkpoint changed")
             if saved["config"] != base:
                 raise ValueError("Resume base configuration changed")
-            for key, value in saved["finetune_config"].items():
+            for key, value in normalized_finetune_config(saved["finetune_config"]).items():
                 if key not in ("epochs", "cpu_threads") and tuning[key] != value:
                     raise ValueError(f"Resume fine-tuning configuration changed: {key}")
             if tuning["epochs"] < saved["epoch"]:
@@ -270,7 +296,9 @@ def finetune(cache_dir, image_cache_dir, initial_checkpoint, output_dir, weights
         output.mkdir(parents=True, exist_ok=True)
         _seed(base["seed"])
         generator = torch.Generator().manual_seed(base["seed"])
-        backbone = _make_backbone(None if saved else weights_path).to(device)
+        backbone = _make_backbone(None if saved or warm_start else weights_path).to(device)
+        if warm_start:
+            backbone.load_state_dict(initial["backbone_state"])
         policy = configure_backbone(backbone, tuning["unfreeze_from"])
         head = build_model(base).to(device)
         head.load_state_dict(initial["model_state"])
@@ -324,7 +352,11 @@ def finetune(cache_dir, image_cache_dir, initial_checkpoint, output_dir, weights
                 "best_score": best_score, "best_epoch": best_epoch, "history": list(history),
                 "initial_validation": initial_metrics,
                 "initial_checkpoint_sha256": source_sha,
-                "initial_frozen_epoch": initial["epoch"], "backbone_policy": policy,
+                "initial_frozen_epoch": initial.get("initial_frozen_epoch", initial["epoch"]),
+                "initial_checkpoint_epoch": initial["epoch"],
+                "initial_checkpoint_purpose": initial["purpose"], "backbone_policy": policy,
+                "augmentation_policy": AUGMENTATION_POLICY if tuning["augmentation"] != "none" else None,
+                "loss_definition": {"name": "cross_entropy", "label_smoothing": tuning["label_smoothing"]},
                 "cache_fingerprint": fingerprint, "pixels_fingerprint": pixel_fingerprint,
                 "windows_sha256": window_hash,
                 "cache_provenance": {k: v for k, v in metadata.items() if k != "rows"},
@@ -379,8 +411,9 @@ def finetune(cache_dir, image_cache_dir, initial_checkpoint, output_dir, weights
                 optimizer.zero_grad(set_to_none=True)
                 logits, labels = forward_images(
                     backbone, head, pixels, batch, base, device, base["history_dropout"], generator,
+                    tuning["augmentation"],
                 )
-                loss = nn.functional.cross_entropy(logits, labels)
+                loss = nn.functional.cross_entropy(logits, labels, label_smoothing=tuning["label_smoothing"])
                 if not bool(torch.isfinite(loss)):
                     raise FloatingPointError("Nonfinite fine-tuning loss; last completed epoch is preserved")
                 loss.backward()
@@ -414,6 +447,7 @@ def finetune(cache_dir, image_cache_dir, initial_checkpoint, output_dir, weights
                 "epoch": epoch, "steps": steps, "train_cross_entropy": total_loss / processed,
                 "validation": metrics, "seconds": time.perf_counter() - epoch_start,
                 "best_epoch": best_epoch, "best_score": best_score,
+                "label_smoothing": tuning["label_smoothing"],
             }
             history.append(record)
             checkpoint = snapshot(epoch)
@@ -439,8 +473,14 @@ def finetune(cache_dir, image_cache_dir, initial_checkpoint, output_dir, weights
             "completed_epochs": history[-1]["epoch"] if history else start_epoch,
             "best_selection_metric": "validation track-balanced macro-F1",
             "validation": metrics, "initial_validation": initial_metrics,
-            "improved_over_frozen_initialization": best_epoch > 0,
-            "fallback_to_frozen_initialization": best_epoch == 0,
+            "improved_over_initialization": best_epoch > 0,
+            "fallback_to_initialization": best_epoch == 0,
+            **({"improved_over_frozen_initialization": best_epoch > 0,
+                "fallback_to_frozen_initialization": best_epoch == 0} if not warm_start else {}),
+            "initial_checkpoint_purpose": initial["purpose"],
+            "initial_checkpoint_epoch": initial["epoch"],
+            "augmentation_policy": AUGMENTATION_POLICY if tuning["augmentation"] != "none" else None,
+            "loss_definition": {"name": "cross_entropy", "label_smoothing": tuning["label_smoothing"]},
             "train_windows": len(train_samples), "validation_windows": len(validation),
             "train_tracks": len(track_counts), "early_stopped": stopped,
             "elapsed_this_invocation_seconds": time.perf_counter() - wall_start,
