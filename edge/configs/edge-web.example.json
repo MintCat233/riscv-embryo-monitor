@@ -1,0 +1,19 @@
+{
+  "catalog": "/absolute/path/to/catalog.json",
+  "models": "/absolute/path/to/exported/models",
+  "history": "/absolute/path/to/results.sqlite3",
+  "checkpoints": {
+    "single": "/absolute/path/to/single/best.pt",
+    "gru_dt": "/absolute/path/to/gru_dt/best.pt"
+  },
+  "remote": {
+    "host": "user@windows-ip",
+    "identity": "/absolute/path/to/ssh/private/key",
+    "known_hosts": "/absolute/path/to/verified/known_hosts",
+    "python": "D:\\embryo-edge\\venv\\Scripts\\python.exe",
+    "worker": "D:\\embryo-edge\\edge_worker.py",
+    "root": "D:\\embryo-edge",
+    "dotnet": "D:\\embryo-edge\\dotnet",
+    "timeout_seconds": 120
+  }
+}
