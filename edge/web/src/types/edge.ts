@@ -1,5 +1,12 @@
-export type ModelKey = "gru_dt" | "single";
-export type BackendKey = "compare" | "simulator" | "pytorch";
+export type ModelKey = string;
+export type InputContract = "single" | "gru_dt";
+export type BackendKey =
+  | "compare_board"
+  | "k230_board"
+  | "pytorch"
+  | "onnx"
+  | "compare"
+  | "simulator";
 export type PredictedClass = "NORMAL" | "NODAL";
 
 export interface FrameInfo {
@@ -18,7 +25,7 @@ export interface SampleItem {
   label: number;
   relative_time_s: number;
   frames: FrameInfo[];
-  available_models?: ModelKey[];
+  available_models?: InputContract[];
 }
 
 export interface DatasetMeta {
@@ -42,24 +49,85 @@ export interface ConversionReport {
   kmodel_bytes?: number;
   execution_scope?: string | null;
   quality_gate?: QualityGate;
-  checkpoint_sha256: string;
-  onnx_sha256: string;
+  checkpoint_sha256?: string;
+  onnx_sha256?: string;
   kmodel_sha256: string;
   complete: boolean;
+}
+
+export interface ModelSpec {
+  id: string;
+  title: string;
+  source: "builtin" | "registry" | "k230_board";
+  input_contract: InputContract;
+  directory?: string | null;
+  checkpoint_path?: string | null;
+  checkpoint_sha256?: string | null;
+  onnx_path?: string | null;
+  onnx_sha256?: string | null;
+  kmodel_path?: string | null;
+  kmodel_sha256?: string | null;
+  kmodel_bytes?: number | null;
+  quant_type?: string | null;
+  w_quant_type?: string | null;
+  remote_dir?: string | null;
+  supported_backends: BackendKey[];
+  on_board?: boolean;
+  board_kmodel_bytes?: number | null;
+  board_kmodel_sha256?: string | null;
+  board_quant_type?: string | null;
+  notes?: string;
+}
+
+export interface BoardInfo {
+  online: boolean;
+  board_name?: string;
+  firmware?: string;
+  nncase?: string;
+  transport?: string;
+  ip?: string;
+  gc_free_bytes?: number | null;
+  last_seen?: number | null;
+  models: string[];
+}
+
+export interface BoardLogEntry {
+  seq: number;
+  ts: string;
+  level: string;
+  request_id?: string | null;
+  line: string;
+}
+
+export interface BoardStatusSnapshot {
+  board: BoardInfo;
+  logs: BoardLogEntry[];
+  latest_seq: number;
+  models: ModelKey[];
+  model_specs: Record<string, ModelSpec>;
+}
+
+export interface ReloadModelsResponse {
+  models: ModelKey[];
+  model_specs: Record<string, ModelSpec>;
+  reports: Record<string, ConversionReport>;
 }
 
 export interface ConfigResponse {
   token: string;
   samples: SampleItem[];
   dataset: DatasetMeta;
-  reports: Partial<Record<ModelKey, ConversionReport>>;
+  reports: Record<string, ConversionReport>;
   remote_host: string;
   quantized_reports?: Record<string, unknown>;
   models: ModelKey[];
+  model_specs?: Record<string, ModelSpec>;
+  registry_dir?: string;
+  board?: BoardInfo;
 }
 
 export interface BackendResult {
-  backend: "pytorch" | "simulator";
+  backend: "pytorch" | "onnx" | "simulator" | "k230_board";
   logits: [number, number];
   scores: {
     NORMAL: number;
@@ -72,6 +140,10 @@ export interface BackendResult {
   quant_type?: string | null;
   simulator_seconds?: number;
   kmodel_sha256?: string;
+  board_infer_ms?: number | null;
+  board_preprocess_ms?: number | null;
+  board_load_ms?: number | null;
+  gc_free_bytes?: number | null;
 }
 
 export interface PredictionRecord {
@@ -81,6 +153,8 @@ export interface PredictionRecord {
   track_id: string;
   relative_time_s: number;
   model: ModelKey;
+  model_title?: string;
+  input_contract?: InputContract;
   checkpoint_sha256: string;
   selected_frames: FrameInfo[];
   label: number;

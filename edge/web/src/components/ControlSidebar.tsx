@@ -1,7 +1,22 @@
 "use client";
 
-import { Cpu, FlaskConical, Loader2, Play, Server } from "lucide-react";
-import type { BackendKey, DatasetMeta, ModelKey, SampleItem } from "@/types/edge";
+import {
+  Cpu,
+  FlaskConical,
+  Loader2,
+  Play,
+  RefreshCw,
+  Server,
+  Wifi,
+} from "lucide-react";
+import type {
+  BackendKey,
+  BoardInfo,
+  DatasetMeta,
+  ModelKey,
+  ModelSpec,
+  SampleItem,
+} from "@/types/edge";
 import { formatTrackCompact, formatTrackDot } from "@/lib/format";
 
 interface ControlSidebarProps {
@@ -11,11 +26,14 @@ interface ControlSidebarProps {
   selectedSample: SampleItem | null;
   dataset: DatasetMeta | null;
   availableModels: ModelKey[];
+  modelSpecs: Record<string, ModelSpec>;
   model: ModelKey;
   onSelectModel: (model: ModelKey) => void;
+  onReloadModels: () => void;
+  reloadingModels: boolean;
   backend: BackendKey;
   onSelectBackend: (backend: BackendKey) => void;
-  hasSimulatorReport: boolean;
+  boardInfo: BoardInfo | null;
   remoteHost?: string;
   running: boolean;
   canRun: boolean;
@@ -24,6 +42,24 @@ interface ControlSidebarProps {
   statusError: boolean;
 }
 
+const BACKEND_LABELS: Record<BackendKey, string> = {
+  compare_board: "参考模型与 K230 实物对比",
+  k230_board: "CanMV · K230 实物开发板",
+  pytorch: "Mac · PyTorch 原模型",
+  onnx: "Mac · ONNX Runtime",
+  compare: "参考模型与 Windows 模拟对比",
+  simulator: "Windows · K230 模拟器",
+};
+
+const BACKEND_ORDER: BackendKey[] = [
+  "compare_board",
+  "k230_board",
+  "pytorch",
+  "onnx",
+  "compare",
+  "simulator",
+];
+
 export function ControlSidebar({
   tracks,
   selectedTrack,
@@ -31,11 +67,14 @@ export function ControlSidebar({
   selectedSample,
   dataset,
   availableModels,
+  modelSpecs,
   model,
   onSelectModel,
+  onReloadModels,
+  reloadingModels,
   backend,
   onSelectBackend,
-  hasSimulatorReport,
+  boardInfo,
   remoteHost,
   running,
   canRun,
@@ -48,17 +87,24 @@ export function ControlSidebar({
       ? "EmbryoNet 官方青鳉测试集 · 演示子集"
       : "开发验证集";
 
+  const currentSpec = modelSpecs[model];
+  const supportedSet = new Set<BackendKey>(
+    currentSpec?.supported_backends ?? ["pytorch", "compare", "simulator"]
+  );
+  const backendOptions = BACKEND_ORDER.filter((key) => supportedSet.has(key));
+  const boardOnline = Boolean(boardInfo?.online);
+  const needsBoard = backend === "k230_board" || backend === "compare_board";
+  const needsRemote = backend === "simulator" || backend === "compare";
+
   return (
     <aside className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 shadow-[0_1px_2px_rgba(32,48,45,0.04)]">
       {/* Sample Section */}
       <div className="mb-4 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <FlaskConical className="h-4 w-4 text-[var(--green)]" />
-          <h2 className="text-[15px] font-semibold text-[var(--ink)]">
-            观察样本
-          </h2>
+          <h2 className="text-[15px] font-semibold text-[var(--ink)]">样本</h2>
         </div>
-        <span className="rounded bg-[#f1f3f0] px-2 py-0.5 text-[11px] font-medium text-[var(--ink)]">
+        <span className="rounded bg-[#f1f3f0] px-2 py-0.5 text-[11px] font-medium text-[var(--muted)]">
           {tracks.length} 个体
         </span>
       </div>
@@ -95,11 +141,44 @@ export function ControlSidebar({
       <hr className="my-5 border-0 border-t border-[var(--line)]" />
 
       {/* Inference Settings */}
-      <div className="mb-4 flex items-center gap-2">
-        <Cpu className="h-4 w-4 text-[var(--green)]" />
-        <h2 className="text-[15px] font-semibold text-[var(--ink)]">
-          推理设置
-        </h2>
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Cpu className="h-4 w-4 text-[var(--green)]" />
+          <h2 className="text-[15px] font-semibold text-[var(--ink)]">
+            推理设置
+          </h2>
+        </div>
+        <button
+          type="button"
+          disabled={running || reloadingModels}
+          onClick={onReloadModels}
+          title="重新扫描本地 registry/ 与已同步的 K230 板端模型"
+          className="inline-flex items-center gap-1 rounded border border-[var(--line)] bg-white px-2 py-1 text-[11px] font-medium text-[var(--green)] transition-colors hover:bg-[var(--green-soft)] disabled:opacity-50"
+        >
+          <RefreshCw
+            className={`h-3 w-3 ${reloadingModels ? "animate-spin" : ""}`}
+          />
+          <span>刷新模型</span>
+        </button>
+      </div>
+
+      {/* Live K230 Status Pill */}
+      <div
+        className={`mb-3.5 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px] ${
+          boardOnline
+            ? "border-[#b8d5c6] bg-[var(--green-soft)] text-[var(--green)]"
+            : "border-[var(--line)] bg-[var(--surface-subtle)] text-[var(--muted)]"
+        }`}
+      >
+        <span className="inline-flex items-center gap-1.5 font-medium">
+          <Wifi className="h-3.5 w-3.5 shrink-0" />
+          <span>{boardOnline ? "K230 实物在线" : "K230 离线"}</span>
+        </span>
+        <span className="truncate text-[10px]">
+          {boardOnline
+            ? `${boardInfo?.models.length ?? 0} 模型${boardInfo?.ip ? ` · ${boardInfo.ip}` : ""}`
+            : "待连接"}
+        </span>
       </div>
 
       <label
@@ -112,19 +191,49 @@ export function ControlSidebar({
         id="model-select"
         value={model}
         disabled={running}
-        onChange={(e) => onSelectModel(e.target.value as ModelKey)}
+        onChange={(e) => onSelectModel(e.target.value)}
         className="w-full rounded-md border border-[var(--line)] bg-white px-2.5 py-2 text-xs text-[var(--ink)] transition-colors hover:border-[var(--line-strong)] disabled:opacity-50"
       >
-        {(availableModels.length > 0 ? availableModels : (["gru_dt", "single"] as ModelKey[])).map(
-          (m) => (
-            <option key={m} value={m}>
-              {m === "gru_dt"
+        {(availableModels.length > 0 ? availableModels : ["gru_dt", "single"]).map(
+          (m) => {
+            const spec = modelSpecs[m];
+            const baseTitle =
+              spec?.title ||
+              (m === "gru_dt"
                 ? "多帧 · MobileNetV2 + Δt-GRU"
-                : "单帧 · MobileNetV2 + 时间"}
-            </option>
-          )
+                : m === "single"
+                  ? "单帧 · MobileNetV2 + 时间"
+                  : m);
+            const suffix =
+              spec?.on_board && spec.source !== "k230_board"
+                ? " · [板端已就绪]"
+                : "";
+            return (
+              <option key={m} value={m}>
+                {baseTitle}
+                {suffix}
+              </option>
+            );
+          }
         )}
       </select>
+
+      {currentSpec && (
+        <div className="mt-1.5 text-[10px] leading-relaxed text-[var(--muted)]">
+          {currentSpec.input_contract === "single"
+            ? "单帧 + 采集时间"
+            : "4 帧因果窗口"}
+          {" · "}
+          {currentSpec.source === "k230_board"
+            ? "K230 板端上报"
+            : currentSpec.source === "registry"
+              ? "动态注册模型"
+              : "保留基准模型"}
+          {currentSpec.quant_type
+            ? ` · ${currentSpec.quant_type === "float32" ? "浮点" : `量化 (${currentSpec.quant_type})`}`
+            : ""}
+        </div>
+      )}
 
       <label
         htmlFor="backend-select"
@@ -135,25 +244,36 @@ export function ControlSidebar({
       <select
         id="backend-select"
         value={backend}
-        disabled={running}
+        disabled={running || backendOptions.length === 0}
         onChange={(e) => onSelectBackend(e.target.value as BackendKey)}
         className="w-full rounded-md border border-[var(--line)] bg-white px-2.5 py-2 text-xs text-[var(--ink)] transition-colors hover:border-[var(--line-strong)] disabled:opacity-50"
       >
-        <option value="compare">原模型与模拟器对比</option>
-        <option value="simulator">Windows · K230 模拟器</option>
-        <option value="pytorch">Mac · PyTorch 原模型</option>
+        {(backendOptions.length > 0
+          ? backendOptions
+          : (["pytorch"] as BackendKey[])
+        ).map((key) => (
+          <option key={key} value={key}>
+            {BACKEND_LABELS[key]}
+          </option>
+        ))}
       </select>
 
-      {!hasSimulatorReport && backend !== "pytorch" && (
+      {needsBoard && !boardOnline && (
         <p className="mt-2 rounded bg-[var(--amber-soft)] px-2.5 py-1.5 text-[11px] text-[var(--amber)]">
-          当前模型缺少已核验的模拟器产物，请切换为 Mac · PyTorch 原模型。
+          CanMV K230 当前离线，请先在开发板启动上报脚本，或切换为本地 PyTorch / ONNX 推理。
         </p>
       )}
 
-      {remoteHost && backend !== "pytorch" && (
+      {needsRemote && !remoteHost && (
+        <p className="mt-2 rounded bg-[var(--amber-soft)] px-2.5 py-1.5 text-[11px] text-[var(--amber)]">
+          当前未配置 Windows 模拟器主机，请切换为本地推理或 K230 实物开发板。
+        </p>
+      )}
+
+      {needsRemote && remoteHost && (
         <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
           <Server className="h-3.5 w-3.5 shrink-0" />
-          <span className="truncate">远程主机：{remoteHost}</span>
+          <span className="truncate">Windows 模拟主机：{remoteHost}</span>
         </div>
       )}
 

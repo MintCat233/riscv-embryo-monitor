@@ -3,9 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Microscope } from "lucide-react";
 import {
+  clearBoardLogs,
+  fetchBoardStatus,
   fetchConfig,
   fetchHistory,
   fetchJob,
+  reloadModels,
   savePredictionNote,
   submitPrediction,
 } from "@/lib/api";
@@ -14,30 +17,67 @@ import {
   formatModelFull,
   getFrameImageUrl,
   getFrameKey,
+  getModelContract,
   supportsModel,
 } from "@/lib/format";
 import type {
   BackendKey,
+  BoardInfo,
+  BoardLogEntry,
   ConfigResponse,
   ModelKey,
+  ModelSpec,
   PredictionRecord,
   ResultViewState,
   TimelineFrame,
 } from "@/types/edge";
+import { BoardConsolePanel } from "./BoardConsolePanel";
 import { ControlSidebar } from "./ControlSidebar";
 import { HistoryPanel } from "./HistoryPanel";
 import { ObservationPanel } from "./ObservationPanel";
 import { ResultsPanel } from "./ResultsPanel";
 
+function pickPreferredBackend(
+  spec: ModelSpec | undefined,
+  boardOnline: boolean,
+  remoteHost: string,
+  current?: BackendKey
+): BackendKey {
+  const supported = spec?.supported_backends ?? ["pytorch"];
+  if (
+    current &&
+    supported.includes(current) &&
+    !(
+      (current === "k230_board" || current === "compare_board") &&
+      !boardOnline
+    ) &&
+    !((current === "simulator" || current === "compare") && !remoteHost)
+  ) {
+    return current;
+  }
+  if (boardOnline) {
+    if (supported.includes("compare_board")) return "compare_board";
+    if (supported.includes("k230_board")) return "k230_board";
+  }
+  if (supported.includes("pytorch")) return "pytorch";
+  if (supported.includes("onnx")) return "onnx";
+  if (remoteHost) {
+    if (supported.includes("compare")) return "compare";
+    if (supported.includes("simulator")) return "simulator";
+  }
+  return supported[0] ?? "pytorch";
+}
+
 export function EmbryoWorkspace() {
   const [config, setConfig] = useState<ConfigResponse | null>(null);
   const [selectedTrack, setSelectedTrack] = useState<string>("");
   const [model, setModel] = useState<ModelKey>("gru_dt");
-  const [backend, setBackend] = useState<BackendKey>("compare");
+  const [backend, setBackend] = useState<BackendKey>("pytorch");
   const [selectedSampleId, setSelectedSampleId] = useState<string | null>(null);
   const [scrollResetKey, setScrollResetKey] = useState<string>("init");
 
   const [running, setRunning] = useState(false);
+  const [reloadingModels, setReloadingModels] = useState(false);
   const [statusMessage, setStatusMessage] = useState("正在加载…");
   const [statusError, setStatusError] = useState(false);
 
@@ -45,7 +85,12 @@ export function EmbryoWorkspace() {
   const [activeResult, setActiveResult] = useState<PredictionRecord | null>(null);
   const [history, setHistory] = useState<PredictionRecord[]>([]);
 
+  const [boardInfo, setBoardInfo] = useState<BoardInfo | null>(null);
+  const [boardLogs, setBoardLogs] = useState<BoardLogEntry[]>([]);
+
   const mountedRef = useRef(true);
+  const latestLogSeqRef = useRef(0);
+  const prevBoardOnlineRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -53,6 +98,16 @@ export function EmbryoWorkspace() {
       mountedRef.current = false;
     };
   }, []);
+
+  const modelSpecs = useMemo<Record<string, ModelSpec>>(
+    () => config?.model_specs ?? {},
+    [config]
+  );
+
+  const contract = useMemo(
+    () => getModelContract(model, modelSpecs),
+    [model, modelSpecs]
+  );
 
   const tracks = useMemo(() => {
     if (!config) return [];
@@ -62,9 +117,11 @@ export function EmbryoWorkspace() {
   const availableSamples = useMemo(() => {
     if (!config || !selectedTrack) return [];
     return config.samples
-      .filter((s) => s.track_id === selectedTrack && supportsModel(s, model))
+      .filter(
+        (s) => s.track_id === selectedTrack && supportsModel(s, model, modelSpecs)
+      )
       .sort((a, b) => a.relative_time_s - b.relative_time_s);
-  }, [config, selectedTrack, model]);
+  }, [config, selectedTrack, model, modelSpecs]);
 
   const selectedSample = useMemo(() => {
     if (!config || !selectedSampleId) return null;
@@ -104,10 +161,12 @@ export function EmbryoWorkspace() {
       nextConfig: ConfigResponse,
       nextTrack: string,
       nextModel: ModelKey,
-      resetScroll = true
+      resetScroll = true,
+      boardOnlineOverride?: boolean
     ) => {
+      const specs = nextConfig.model_specs ?? {};
       const matching = nextConfig.samples
-        .filter((s) => s.track_id === nextTrack && supportsModel(s, nextModel))
+        .filter((s) => s.track_id === nextTrack && supportsModel(s, nextModel, specs))
         .sort((a, b) => a.relative_time_s - b.relative_time_s);
       const firstId = matching[0]?.id ?? null;
 
@@ -116,6 +175,16 @@ export function EmbryoWorkspace() {
       setSelectedSampleId(firstId);
       setActiveResult(null);
       setResultState("idle");
+
+      const isOnline = boardOnlineOverride ?? Boolean(nextConfig.board?.online);
+      setBackend((prev) =>
+        pickPreferredBackend(
+          specs[nextModel],
+          isOnline,
+          nextConfig.remote_host,
+          prev
+        )
+      );
 
       if (resetScroll) {
         setScrollResetKey(`${nextTrack}::${nextModel}::${Date.now()}`);
@@ -132,7 +201,7 @@ export function EmbryoWorkspace() {
     []
   );
 
-  // Boot: load config + history
+  // Boot: load config + history + initial board status
   useEffect(() => {
     let cancelled = false;
     async function boot() {
@@ -140,21 +209,43 @@ export function EmbryoWorkspace() {
         const cfg = await fetchConfig();
         if (cancelled) return;
         setConfig(cfg);
+        if (cfg.board) {
+          setBoardInfo(cfg.board);
+          prevBoardOnlineRef.current = Boolean(cfg.board.online);
+        }
 
         const defaultModel: ModelKey = cfg.models.includes("gru_dt")
           ? "gru_dt"
           : (cfg.models[0] ?? "single");
         const initialTrack = cfg.samples[0]?.track_id ?? "";
+        const initialOnline = Boolean(cfg.board?.online);
 
-        if (!cfg.reports[defaultModel] || !cfg.remote_host) {
-          setBackend("pytorch");
-        }
+        setBackend(
+          pickPreferredBackend(
+            cfg.model_specs?.[defaultModel],
+            initialOnline,
+            cfg.remote_host
+          )
+        );
+        applyTrackAndModelSelection(
+          cfg,
+          initialTrack,
+          defaultModel,
+          true,
+          initialOnline
+        );
 
-        applyTrackAndModelSelection(cfg, initialTrack, defaultModel, true);
-
-        const rows = await fetchHistory();
+        const [rows, snap] = await Promise.all([
+          fetchHistory(),
+          fetchBoardStatus(0).catch(() => null),
+        ]);
         if (!cancelled) {
           setHistory(rows);
+          if (snap) {
+            setBoardInfo(snap.board);
+            setBoardLogs(snap.logs.slice(-250));
+            latestLogSeqRef.current = snap.latest_seq;
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -171,14 +262,128 @@ export function EmbryoWorkspace() {
     };
   }, [applyTrackAndModelSelection]);
 
+  // Poll live K230 board status & logs every 1.5s
+  useEffect(() => {
+    if (!config) return;
+    const timer = setInterval(async () => {
+      try {
+        const snap = await fetchBoardStatus(latestLogSeqRef.current);
+        if (!mountedRef.current) return;
+        setBoardInfo(snap.board);
+        if (snap.logs.length > 0) {
+          latestLogSeqRef.current = snap.latest_seq;
+          setBoardLogs((prev) => [...prev, ...snap.logs].slice(-250));
+        }
+
+        setConfig((prev) => {
+          if (!prev) return prev;
+          const prevModelsKey = prev.models.join("|");
+          const nextModelsKey = snap.models.join("|");
+          const prevOnBoardKey = Object.values(prev.model_specs ?? {})
+            .map((s) => `${s.id}:${Boolean(s.on_board)}`)
+            .join("|");
+          const nextOnBoardKey = Object.values(snap.model_specs ?? {})
+            .map((s) => `${s.id}:${Boolean(s.on_board)}`)
+            .join("|");
+          if (prevModelsKey === nextModelsKey && prevOnBoardKey === nextOnBoardKey) {
+            return prev;
+          }
+          return {
+            ...prev,
+            models: snap.models,
+            model_specs: snap.model_specs,
+            board: snap.board,
+          };
+        });
+
+        const becameOnline = !prevBoardOnlineRef.current && snap.board.online;
+        prevBoardOnlineRef.current = snap.board.online;
+        if (becameOnline && !running) {
+          setBackend((prevBackend) =>
+            pickPreferredBackend(
+              snap.model_specs?.[model],
+              true,
+              config.remote_host,
+              prevBackend === "pytorch" ? undefined : prevBackend
+            )
+          );
+        }
+      } catch {
+        // Ignore transient polling failures so active UI is undisturbed.
+      }
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [config, model, running]);
+
   const handleTrackChange = (nextTrack: string) => {
     if (!config || running) return;
-    applyTrackAndModelSelection(config, nextTrack, model, true);
+    applyTrackAndModelSelection(
+      config,
+      nextTrack,
+      model,
+      true,
+      Boolean(boardInfo?.online)
+    );
   };
 
   const handleModelChange = (nextModel: ModelKey) => {
     if (!config || running) return;
-    applyTrackAndModelSelection(config, selectedTrack, nextModel, true);
+    applyTrackAndModelSelection(
+      config,
+      selectedTrack,
+      nextModel,
+      true,
+      Boolean(boardInfo?.online)
+    );
+  };
+
+  const handleReloadModels = async () => {
+    if (!config || running || reloadingModels) return;
+    setReloadingModels(true);
+    try {
+      const reloaded = await reloadModels(config.token);
+      if (!mountedRef.current) return;
+      const nextCfg: ConfigResponse = {
+        ...config,
+        models: reloaded.models,
+        model_specs: reloaded.model_specs,
+        reports: reloaded.reports,
+      };
+      setConfig(nextCfg);
+      const targetModel = reloaded.models.includes(model)
+        ? model
+        : (reloaded.models[0] ?? "gru_dt");
+      applyTrackAndModelSelection(
+        nextCfg,
+        selectedTrack,
+        targetModel,
+        false,
+        Boolean(boardInfo?.online)
+      );
+      setStatusMessage(`已刷新模型列表（共 ${reloaded.models.length} 个模型）。`);
+      setStatusError(false);
+    } catch (err) {
+      if (mountedRef.current) {
+        setStatusMessage(err instanceof Error ? err.message : "刷新模型失败");
+        setStatusError(true);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setReloadingModels(false);
+      }
+    }
+  };
+
+  const handleClearBoardLogs = async () => {
+    if (!config) return;
+    try {
+      await clearBoardLogs(config.token);
+      if (mountedRef.current) {
+        setBoardLogs([]);
+      }
+    } catch {
+      // Ignore clear failure
+    }
   };
 
   const handleSelectSample = (sampleId: string) => {
@@ -195,7 +400,11 @@ export function EmbryoWorkspace() {
     setRunning(true);
     setResultState("running");
     setActiveResult(null);
-    setStatusMessage("正在推理，请稍候。");
+    setStatusMessage(
+      backend === "k230_board" || backend === "compare_board"
+        ? "已下发至 CanMV K230 开发板，请查看下方实时日志…"
+        : "正在推理，请稍候。"
+    );
     setStatusError(false);
 
     try {
@@ -262,19 +471,42 @@ export function EmbryoWorkspace() {
     setSelectedTrack(row.track_id);
     setModel(row.model);
     setSelectedSampleId(row.sample_id);
-    setBackend(row.results.length === 2 ? "compare" : row.results[0].backend);
+    if (row.results.length === 2) {
+      const hasBoard = row.results.some((r) => r.backend === "k230_board");
+      setBackend(hasBoard ? "compare_board" : "compare");
+    } else if (row.results[0]) {
+      setBackend(row.results[0].backend);
+    }
     setActiveResult(row);
     setResultState("history");
     setStatusMessage(`载入 ${formatLocalTime(row.created)} 的记录。`);
     setStatusError(false);
   };
 
-  const hasSimulatorReport = Boolean(config?.reports?.[model]);
-  const canRun = Boolean(
-    config &&
-      selectedSample &&
-      (backend === "pytorch" || hasSimulatorReport)
-  );
+  const currentSpec = modelSpecs[model];
+  const boardOnline = Boolean(boardInfo?.online);
+  const canRun = useMemo(() => {
+    if (!config || !selectedSample) return false;
+    if (
+      currentSpec &&
+      !currentSpec.supported_backends.includes(backend)
+    ) {
+      return false;
+    }
+    if (
+      (backend === "k230_board" || backend === "compare_board") &&
+      !boardOnline
+    ) {
+      return false;
+    }
+    if (
+      (backend === "simulator" || backend === "compare") &&
+      (!config.reports?.[model] || !config.remote_host)
+    ) {
+      return false;
+    }
+    return true;
+  }, [backend, boardOnline, config, currentSpec, model, selectedSample]);
 
   return (
     <main className="mx-auto max-w-[1660px] px-4 py-6 sm:px-[3%] sm:py-8">
@@ -289,25 +521,25 @@ export function EmbryoWorkspace() {
               青鳉胚胎时序质量评估工作台
             </h1>
             <p className="text-[11px] text-[var(--muted)]">
-              RISC-V K230 边缘推理与 PyTorch 原模型真实对照 · 本地离线运行
+              CanMV K230 RISC-V 实物联调 · 动态模型热切换 · PyTorch / ONNX 对照
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-[11px]">
           <span className="rounded-md bg-[var(--green-soft)] px-2.5 py-1 font-medium text-[var(--green)]">
-            {formatModelFull(model)}
+            {formatModelFull(model, modelSpecs)}
           </span>
           {config && (
             <span className="rounded-md bg-[#f1f3f0] px-2.5 py-1 text-[var(--muted)]">
-              {config.samples.length} 个观察时点
+              {config.samples.length} 个观察时点 · {config.models.length} 个模型
             </span>
           )}
         </div>
       </header>
 
       {/* Main 3-Column Workspace */}
-      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[240px_minmax(340px,1fr)] xl:grid-cols-[245px_minmax(380px,1fr)_350px]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[245px_minmax(340px,1fr)] xl:grid-cols-[255px_minmax(380px,1fr)_350px]">
         <ControlSidebar
           tracks={tracks}
           selectedTrack={selectedTrack}
@@ -315,11 +547,14 @@ export function EmbryoWorkspace() {
           selectedSample={selectedSample}
           dataset={config?.dataset ?? null}
           availableModels={config?.models ?? ["gru_dt", "single"]}
+          modelSpecs={modelSpecs}
           model={model}
           onSelectModel={handleModelChange}
+          onReloadModels={handleReloadModels}
+          reloadingModels={reloadingModels}
           backend={backend}
           onSelectBackend={setBackend}
-          hasSimulatorReport={hasSimulatorReport}
+          boardInfo={boardInfo}
           remoteHost={config?.remote_host}
           running={running}
           canRun={canRun}
@@ -329,7 +564,7 @@ export function EmbryoWorkspace() {
         />
 
         <ObservationPanel
-          model={model}
+          contract={contract}
           selectedSample={selectedSample}
           availableSamples={availableSamples}
           timelineFrames={timelineFrames}
@@ -344,13 +579,22 @@ export function EmbryoWorkspace() {
             activeResult={activeResult}
             resultState={resultState}
             conversionReport={config?.reports?.[model]}
+            modelSpec={currentSpec}
           />
         </div>
       </div>
 
+      {/* Live K230 Board Console */}
+      <BoardConsolePanel
+        board={boardInfo}
+        logs={boardLogs}
+        onClearLogs={handleClearBoardLogs}
+      />
+
       {/* Persisted History Table */}
       <HistoryPanel
         records={history}
+        modelSpecs={modelSpecs}
         running={running}
         onSaveNote={handleSaveNote}
         onViewRecord={handleViewRecord}

@@ -1,9 +1,11 @@
 import type {
   BackendKey,
+  BoardStatusSnapshot,
   ConfigResponse,
   JobStatus,
   ModelKey,
   PredictionRecord,
+  ReloadModelsResponse,
 } from "@/types/edge";
 
 async function apiRequest<T>(
@@ -45,6 +47,28 @@ async function apiRequest<T>(
 
 export function fetchConfig(): Promise<ConfigResponse> {
   return apiRequest<ConfigResponse>("/api/config");
+}
+
+export function reloadModels(token: string): Promise<ReloadModelsResponse> {
+  return apiRequest<ReloadModelsResponse>(
+    "/api/models/reload",
+    { method: "POST" },
+    token
+  );
+}
+
+export function fetchBoardStatus(since = 0): Promise<BoardStatusSnapshot> {
+  return apiRequest<BoardStatusSnapshot>(
+    `/api/board/status?since=${encodeURIComponent(String(since))}`
+  );
+}
+
+export function clearBoardLogs(token: string): Promise<{ cleared: boolean }> {
+  return apiRequest<{ cleared: boolean }>(
+    "/api/board/logs/clear",
+    { method: "POST" },
+    token
+  );
 }
 
 export function fetchHistory(): Promise<PredictionRecord[]> {

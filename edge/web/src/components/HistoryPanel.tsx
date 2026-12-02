@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Download, Eye, History, Save } from "lucide-react";
-import type { PredictionRecord } from "@/types/edge";
+import type { BackendResult, ModelSpec, PredictionRecord } from "@/types/edge";
 import {
   formatHours,
   formatLabelName,
@@ -14,6 +14,7 @@ import {
 
 interface HistoryPanelProps {
   records: PredictionRecord[];
+  modelSpecs?: Record<string, ModelSpec>;
   running: boolean;
   onSaveNote: (predictionId: string, note: string) => Promise<void>;
   onViewRecord: (record: PredictionRecord) => void;
@@ -21,13 +22,22 @@ interface HistoryPanelProps {
 
 interface HistoryRowProps {
   record: PredictionRecord;
+  modelSpecs?: Record<string, ModelSpec>;
   running: boolean;
   onSaveNote: (predictionId: string, note: string) => Promise<void>;
   onViewRecord: (record: PredictionRecord) => void;
 }
 
+function shortBackendTag(backend: BackendResult["backend"]): string {
+  if (backend === "k230_board") return "K230实物";
+  if (backend === "simulator") return "模拟";
+  if (backend === "onnx") return "ONNX";
+  return "原模型";
+}
+
 function HistoryRow({
   record,
+  modelSpecs,
   running,
   onSaveNote,
   onViewRecord,
@@ -66,9 +76,9 @@ function HistoryRow({
           {formatHours(record.relative_time_s)}
         </div>
       </td>
-      <td className="px-3 py-2.5 whitespace-nowrap text-[11px]">
-        <span className="inline-block rounded bg-[#f1f3f0] px-2 py-0.5 text-[var(--ink)]">
-          {formatModelShort(record.model)}
+      <td className="px-3 py-2.5 text-[11px]">
+        <span className="inline-block max-w-[180px] truncate rounded bg-[#f1f3f0] px-2 py-0.5 text-[var(--ink)]">
+          {formatModelShort(record.model, record.model_title, modelSpecs)}
         </span>
       </td>
       <td className="px-3 py-2.5 whitespace-nowrap text-[11px]">
@@ -84,7 +94,7 @@ function HistoryRow({
         {record.results.map((r) => (
           <div key={`${record.id}-${r.backend}`}>
             <span className="text-[var(--muted)]">
-              {r.backend === "simulator" ? "模拟" : "原模型"} ·{" "}
+              {shortBackendTag(r.backend)} ·{" "}
             </span>
             <span
               className={`font-medium ${
@@ -142,6 +152,7 @@ function HistoryRow({
 
 export function HistoryPanel({
   records,
+  modelSpecs,
   running,
   onSaveNote,
   onViewRecord,
@@ -205,6 +216,7 @@ export function HistoryPanel({
                 <HistoryRow
                   key={record.id}
                   record={record}
+                  modelSpecs={modelSpecs}
                   running={running}
                   onSaveNote={onSaveNote}
                   onViewRecord={onViewRecord}

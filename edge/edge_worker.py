@@ -217,27 +217,40 @@ def compile_model(directory, quant_type="int16", validate_only=False, compile_on
 
 
 def serve(root):
+    import re
     import _nncase
+    safe_dir = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    root_path = Path(root).resolve()
     runners = {}
     print("EDGE_RESULT " + json.dumps({"ready": True, "hostname": platform.node(),
                                        "nncase": str(_nncase.__version__)}), flush=True)
-    # Fixed model names; incoming requests cannot open arbitrary paths.
+    # Validated model directories under root; incoming requests cannot traverse outside root.
     for line in sys.stdin:
         request = {}
         try:
             request = json.loads(line)
             name = request["model"]
-            if name not in ("single", "gru_dt"):
-                raise ValueError("Unsupported model")
             variant = request.get("variant", "int16")
-            if variant not in ("float32", "int16"):
+            if variant not in ("float32", "int16", "uint8"):
                 raise ValueError("Unsupported variant")
-            key = name + ("_float" if variant == "float32" else "")
+            remote_dir = request.get("remote_dir")
+            if remote_dir:
+                if not safe_dir.match(remote_dir):
+                    raise ValueError("Invalid remote_dir")
+                key = remote_dir
+            else:
+                if name not in ("single", "gru_dt"):
+                    raise ValueError("Unsupported model")
+                key = name + ("_float" if variant == "float32" else "")
+            target_dir = (root_path / key).resolve()
+            if target_dir.parent != root_path:
+                raise ValueError("Invalid model directory path")
             if key not in runners:
-                runners[key] = Runner(Path(root) / key)
+                runners[key] = Runner(target_dir)
             runner = runners[key]
-            if request["checkpoint_sha256"] != runner.manifest["checkpoint_sha256"]:
-                raise ValueError("Remote checkpoint identity differs")
+            if request.get("checkpoint_sha256") and not str(request["checkpoint_sha256"]).startswith(("onnx:", "kmodel:")):
+                if request["checkpoint_sha256"] != runner.manifest["checkpoint_sha256"]:
+                    raise ValueError("Remote checkpoint identity differs")
             if request["kmodel_sha256"] != runner.model_hash:
                 raise ValueError("Remote kmodel identity differs")
             arrays = []

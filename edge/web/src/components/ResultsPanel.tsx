@@ -8,7 +8,9 @@ import {
   XCircle,
 } from "lucide-react";
 import type {
+  BackendResult,
   ConversionReport,
+  ModelSpec,
   PredictionRecord,
   ResultViewState,
   SampleItem,
@@ -20,6 +22,7 @@ interface ResultsPanelProps {
   activeResult: PredictionRecord | null;
   resultState: ResultViewState;
   conversionReport: ConversionReport | undefined;
+  modelSpec?: ModelSpec;
 }
 
 const STATE_LABEL: Record<ResultViewState, string> = {
@@ -30,11 +33,21 @@ const STATE_LABEL: Record<ResultViewState, string> = {
   failed: "运行失败",
 };
 
+function formatBackendTitle(item: BackendResult): string {
+  if (item.backend === "k230_board") return "CanMV K230 实物推理";
+  if (item.backend === "simulator") {
+    return item.quant_type === "float32" ? "K230 浮点模拟" : "K230 KPU 量化模拟";
+  }
+  if (item.backend === "onnx") return "ONNX Runtime 导出模型";
+  return "PyTorch 原模型";
+}
+
 export function ResultsPanel({
   selectedSample,
   activeResult,
   resultState,
   conversionReport,
+  modelSpec,
 }: ResultsPanelProps) {
   const targetFrame =
     selectedSample && selectedSample.frames.length > 0
@@ -46,6 +59,12 @@ export function ResultsPanel({
     : activeResult
       ? formatLabelName(activeResult.label)
       : null;
+
+  const kmodelBytes =
+    conversionReport?.kmodel_bytes ??
+    modelSpec?.board_kmodel_bytes ??
+    modelSpec?.kmodel_bytes ??
+    undefined;
 
   return (
     <section className="min-w-0 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 shadow-[0_1px_2px_rgba(32,48,45,0.04)]">
@@ -102,12 +121,7 @@ export function ResultsPanel({
       ) : activeResult && activeResult.results.length > 0 ? (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-1">
           {activeResult.results.map((item) => {
-            const title =
-              item.backend === "simulator"
-                ? item.quant_type === "float32"
-                  ? "K230 浮点模拟"
-                  : "K230 KPU 量化模拟"
-                : "PyTorch 原模型";
+            const title = formatBackendTitle(item);
             const expected = formatLabelName(activeResult.label);
             const matched = item.predicted_class === expected;
             const isNodal = item.predicted_class === "NODAL";
@@ -162,7 +176,9 @@ export function ResultsPanel({
                           className={`h-full rounded-full transition-all duration-300 ${
                             cls === "NODAL" ? "bg-[#b49b74]" : "bg-[#67907c]"
                           }`}
-                          style={{ width: `${Math.max(0, Math.min(100, score * 100))}%` }}
+                          style={{
+                            width: `${Math.max(0, Math.min(100, score * 100))}%`,
+                          }}
                         />
                       </div>
                     </div>
@@ -174,6 +190,20 @@ export function ResultsPanel({
                   {item.simulator_seconds !== undefined && (
                     <div>模拟计算 {item.simulator_seconds.toFixed(2)} s</div>
                   )}
+                  {item.board_infer_ms !== undefined &&
+                    item.board_infer_ms !== null && (
+                      <div>
+                        板端预处理{" "}
+                        {item.board_preprocess_ms !== undefined &&
+                        item.board_preprocess_ms !== null
+                          ? `${Math.round(item.board_preprocess_ms)} ms · `
+                          : ""}
+                        推理 {(item.board_infer_ms / 1000).toFixed(2)} s
+                        {item.board_load_ms
+                          ? ` · 加载 ${Math.round(item.board_load_ms)} ms`
+                          : ""}
+                      </div>
+                    )}
                 </div>
               </article>
             );
@@ -188,7 +218,7 @@ export function ResultsPanel({
       {/* Backend Score Difference */}
       {activeResult?.absolute_nodal_score_difference !== undefined && (
         <div className="mt-3 rounded-md bg-[#edf4ef] px-3 py-2 text-[11px] font-medium text-[var(--green)]">
-          原模型与模拟器分数差：
+          双后端 NODAL 分数差：
           {(activeResult.absolute_nodal_score_difference * 100).toFixed(4)}{" "}
           个百分点
         </div>
@@ -206,36 +236,61 @@ export function ResultsPanel({
             <>
               <p className="text-[var(--ink)]">
                 {conversionReport.quant_type === "float32"
-                  ? "浮点 · CPU/VM 路径"
+                  ? "浮点 · RISC-V CPU / StackVM 路径"
                   : `量化 · KPU + CPU/VM · 激活 ${conversionReport.quant_type} / 权重 ${conversionReport.w_quant_type ?? "—"}`}
               </p>
               <p>
-                {conversionReport.validation_samples ?? "—"} 个开发验证时点 ·
-                分类一致率{" "}
-                {conversionReport.class_agreement !== undefined
-                  ? formatPct(conversionReport.class_agreement)
-                  : "—"}
-                <br />
-                最大分数差{" "}
-                {conversionReport.max_abs_score_error !== undefined
-                  ? `${(conversionReport.max_abs_score_error * 100).toFixed(4)} 个百分点`
-                  : "—"}
-                <br />
-                模型{" "}
-                {conversionReport.kmodel_bytes !== undefined
-                  ? `${(conversionReport.kmodel_bytes / 1048576).toFixed(2)} MiB`
+                {conversionReport.validation_samples !== undefined ? (
+                  <>
+                    {conversionReport.validation_samples} 个开发验证时点 ·
+                    分类一致率{" "}
+                    {conversionReport.class_agreement !== undefined
+                      ? formatPct(conversionReport.class_agreement)
+                      : "—"}
+                    <br />
+                    最大分数差{" "}
+                    {conversionReport.max_abs_score_error !== undefined
+                      ? `${(conversionReport.max_abs_score_error * 100).toFixed(4)} 个百分点`
+                      : "—"}
+                    <br />
+                  </>
+                ) : null}
+                模型体积{" "}
+                {kmodelBytes !== undefined
+                  ? `${(kmodelBytes / 1048576).toFixed(2)} MiB`
                   : "—"}
               </p>
-              <p>
-                模拟在 Windows 运行，板端耗时待实测。当前时间以原孔开始采集为起点。
-              </p>
+              {modelSpec?.notes && <p>{modelSpec.notes}</p>}
               {conversionReport.quality_gate &&
                 !conversionReport.quality_gate.passed && (
                   <p className="flex items-center gap-1.5 rounded bg-[var(--amber-soft)] px-2 py-1 text-[var(--amber)]">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                    <span>量化精度未达门槛。</span>
+                    <span>量化精度未达预设门槛。</span>
                   </p>
                 )}
+            </>
+          ) : modelSpec ? (
+            <>
+              <p className="text-[var(--ink)]">
+                {modelSpec.title}（
+                {modelSpec.input_contract === "single"
+                  ? "单帧输入契约"
+                  : "4 帧因果输入契约"}
+                ）
+              </p>
+              <p>
+                来源：
+                {modelSpec.source === "k230_board"
+                  ? "CanMV K230 开发板实时上报"
+                  : modelSpec.source === "registry"
+                    ? "本地动态注册目录"
+                    : "保留基准模型"}
+                {kmodelBytes !== undefined
+                  ? ` · 体积 ${(kmodelBytes / 1048576).toFixed(2)} MiB`
+                  : ""}
+                {modelSpec.quant_type ? ` · 精度 ${modelSpec.quant_type}` : ""}
+              </p>
+              {modelSpec.notes && <p>{modelSpec.notes}</p>}
             </>
           ) : (
             <p>转换报告待核对</p>

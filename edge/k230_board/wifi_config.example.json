@@ -1,0 +1,10 @@
+{
+  "mode": "wifi_ap",
+  "ap_ssid": "K230_Embryo",
+  "ap_password": "",
+  "webui_host": "",
+  "webui_port": 8766,
+  "ssid": "",
+  "password": "",
+  "timeout_s": 15
+}

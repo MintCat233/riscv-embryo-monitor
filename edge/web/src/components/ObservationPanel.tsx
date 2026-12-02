@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef } from "react";
 import { ChevronLeft, ChevronRight, Clock, Film } from "lucide-react";
-import type { ModelKey, SampleItem, TimelineFrame } from "@/types/edge";
+import type { InputContract, SampleItem, TimelineFrame } from "@/types/edge";
 import {
   formatDeltaMinutes,
   formatHours,
@@ -12,7 +12,7 @@ import {
 } from "@/lib/format";
 
 interface ObservationPanelProps {
-  model: ModelKey;
+  contract: InputContract;
   selectedSample: SampleItem | null;
   availableSamples: SampleItem[];
   timelineFrames: TimelineFrame[];
@@ -22,7 +22,7 @@ interface ObservationPanelProps {
 }
 
 export function ObservationPanel({
-  model,
+  contract,
   selectedSample,
   availableSamples,
   timelineFrames,
@@ -31,7 +31,7 @@ export function ObservationPanel({
   onSelectSample,
 }: ObservationPanelProps) {
   const filmstripRef = useRef<HTMLDivElement | null>(null);
-  const isSingle = model === "single";
+  const isSingle = contract === "single";
 
   useEffect(() => {
     if (filmstripRef.current) {
@@ -116,12 +116,12 @@ export function ObservationPanel({
         )}
       </div>
 
-      {/* Causal 4-Frame Input Strip for gru_dt */}
+      {/* Causal 4-Frame Input Strip for gru_dt contract */}
       {!isSingle && selectedSample && selectedSample.frames.length > 1 && (
         <div className="mt-4 rounded-lg border border-[var(--line)] bg-[var(--surface-subtle)] p-3">
           <div className="mb-2 flex items-center justify-between gap-2 text-[11px]">
             <span className="font-medium text-[var(--ink)]">
-              当前送入 Δt-GRU 的 4 帧因果序列
+              当前送入时序模型的 4 帧因果序列
             </span>
             <span className="text-[var(--muted)]">
               {formatHours(selectedSample.frames[0].relative_time_s)} —{" "}
@@ -131,7 +131,8 @@ export function ObservationPanel({
           <div className="grid grid-cols-4 gap-2">
             {selectedSample.frames.map((frame, idx) => {
               const isLast = idx === selectedSample.frames.length - 1;
-              const deltaToTarget = selectedSample.relative_time_s - frame.relative_time_s;
+              const deltaToTarget =
+                selectedSample.relative_time_s - frame.relative_time_s;
               return (
                 <div
                   key={getFrameKey(frame)}

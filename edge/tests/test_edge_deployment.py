@@ -5,6 +5,7 @@ import json
 import struct
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -211,6 +212,146 @@ class WebWorkflowTest(unittest.TestCase):
         path.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "catalog identity"):
             create_app(config)
+
+    def test_dynamic_model_registry_hot_reload_and_execution(self):
+        initial_cfg = self.client.get("/api/config").json()
+        self.assertEqual(set(initial_cfg["models"]), {"single", "gru_dt"})
+
+        reg_dir = Path(self.config["models"]) / "registry" / "gru_dt_cand_v2"
+        reg_dir.mkdir(parents=True)
+        cand_ckpt = reg_dir / "best.pt"
+        cand_ckpt.write_bytes(b"candidate checkpoint v2 bytes")
+        cand_kmodel = reg_dir / "model.kmodel"
+        header = struct.pack("<8I", 0x4B4D444C, 7, 0, 8, 1, 0, 0, 0)
+        cpu_mod = struct.pack("<16s4IQ", b"stackvm", 1, 0, 1, 0, 48) + b"\0" * 8
+        cand_kmodel.write_bytes(header + cpu_mod)
+        (reg_dir / "model_card.json").write_text(json.dumps({
+            "id": "gru_dt_cand_v2",
+            "title": "多帧 · 候选优化版 v2",
+            "input_contract": "gru_dt",
+            "quant_type": "float32",
+            "checkpoint": "best.pt",
+            "kmodel": "model.kmodel",
+            "remote_dir": "gru_dt_cand_v2",
+            "notes": "热加载测试模型",
+        }), encoding="utf-8")
+
+        self.assertEqual(self.client.post("/api/models/reload").status_code, 403)
+        reload_res = self.client.post("/api/models/reload", headers=self.headers)
+        self.assertEqual(reload_res.status_code, 200)
+        body = reload_res.json()
+        self.assertIn("gru_dt_cand_v2", body["models"])
+        spec = body["model_specs"]["gru_dt_cand_v2"]
+        self.assertEqual(spec["input_contract"], "gru_dt")
+        self.assertIn("pytorch", spec["supported_backends"])
+        self.assertIn("compare", spec["supported_backends"])
+
+        with patch.object(self.app.state.workspace, "reference", return_value=[-2.5, 3.0]):
+            resp = self.client.post("/api/predict", json={
+                "sample_id": "validation-1",
+                "model": "gru_dt_cand_v2",
+                "backend": "pytorch",
+            }, headers=self.headers)
+            self.assertEqual(resp.status_code, 202)
+            jid = resp.json()["id"]
+            for _ in range(100):
+                st = self.client.get("/api/jobs/" + jid).json()
+                if st["state"] in ("complete", "failed"):
+                    break
+                time.sleep(0.02)
+            self.assertEqual(st["state"], "complete")
+            self.assertEqual(st["result"]["model"], "gru_dt_cand_v2")
+            self.assertEqual(st["result"]["model_title"], "多帧 · 候选优化版 v2")
+            self.assertEqual(st["result"]["results"][0]["predicted_class"], "NODAL")
+            self.assertEqual(len(st["result"]["selected_frames"]), 4)
+
+        bad_dir = Path(self.config["models"]) / "registry" / "bad_model"
+        bad_dir.mkdir(parents=True)
+        (bad_dir / "model_card.json").write_text(json.dumps({
+            "id": "bad_model",
+            "input_contract": "invalid_contract",
+        }), encoding="utf-8")
+        bad_res = self.client.post("/api/models/reload", headers=self.headers)
+        self.assertEqual(bad_res.status_code, 400)
+        self.assertIn("gru_dt_cand_v2", self.client.get("/api/config").json()["models"])
+
+    def test_k230_board_live_model_registration_logs_and_inference(self):
+        reg = self.client.post("/api/board/register", json={
+            "board_name": "k230_canmv_v3p0",
+            "firmware": "v1.8-0-gc2d1f5c",
+            "nncase": "2.11.0",
+            "transport": "wifi_sta",
+            "ip": "192.168.137.55",
+            "gc_free_bytes": 4118000,
+            "models": [
+                {"id": "gru_dt", "title": "多帧 · MobileNetV2 + Δt-GRU", "input_contract": "gru_dt",
+                 "kmodel_bytes": 12944384, "quant_type": "float32"},
+                {"id": "gru_k230_only_v3", "title": "四帧混合精度新模型 v3", "input_contract": "gru_dt",
+                 "kmodel_bytes": 4300800, "quant_type": "int16"},
+            ],
+        })
+        self.assertEqual(reg.status_code, 200)
+        specs = reg.json()["model_specs"]
+        self.assertIn("gru_k230_only_v3", specs)
+        self.assertEqual(specs["gru_k230_only_v3"]["source"], "k230_board")
+        self.assertEqual(specs["gru_k230_only_v3"]["supported_backends"], ["k230_board"])
+        self.assertIn("compare_board", specs["gru_dt"]["supported_backends"])
+
+        def fake_k230_worker():
+            for _ in range(50):
+                polled = self.client.get("/api/board/poll").json()
+                task = polled.get("task")
+                if task:
+                    self.assertEqual(task["model_id"], "gru_k230_only_v3")
+                    self.assertEqual(len(task["frame_urls"]), 4)
+                    img_resp = self.client.get(task["frame_urls"][0])
+                    self.assertEqual(img_resp.status_code, 200)
+                    self.client.post("/api/board/log", json={
+                        "line": "已加载 gru_k230_only_v3 (4.10 MiB)，执行 KPU/StackVM 推理中...",
+                        "request_id": task["request_id"],
+                    })
+                    self.client.post("/api/board/result", json={
+                        "request_id": task["request_id"],
+                        "model_id": "gru_k230_only_v3",
+                        "logits": [-9.5, 10.2],
+                        "load_ms": 185,
+                        "preprocess_ms": 220,
+                        "infer_ms": 412,
+                        "gc_free_bytes": 4112000,
+                        "quant_type": "int16",
+                    })
+                    return
+                time.sleep(0.02)
+
+        worker_thread = threading.Thread(target=fake_k230_worker, daemon=True)
+        worker_thread.start()
+
+        pred_resp = self.client.post("/api/predict", json={
+            "sample_id": "validation-1",
+            "model": "gru_k230_only_v3",
+            "backend": "k230_board",
+        }, headers=self.headers)
+        self.assertEqual(pred_resp.status_code, 202)
+        job_id = pred_resp.json()["id"]
+        for _ in range(100):
+            job_state = self.client.get("/api/jobs/" + job_id).json()
+            if job_state["state"] in ("complete", "failed"):
+                break
+            time.sleep(0.02)
+        worker_thread.join(timeout=2)
+
+        self.assertEqual(job_state["state"], "complete")
+        r0 = job_state["result"]["results"][0]
+        self.assertEqual(r0["backend"], "k230_board")
+        self.assertEqual(r0["predicted_class"], "NODAL")
+        self.assertEqual(r0["board_infer_ms"], 412)
+        self.assertIn("CanMV K230 实物开发板", r0["execution"])
+
+        snap = self.client.get("/api/board/status?since=0").json()
+        self.assertTrue(snap["board"]["online"])
+        self.assertTrue(any("gru_k230_only_v3" in item["line"] for item in snap["logs"]))
+        csv_text = self.client.get("/api/export.csv").text
+        self.assertIn("CanMV K230 实物开发板", csv_text)
 
 
 if __name__ == "__main__":

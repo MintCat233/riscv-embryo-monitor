@@ -1,4 +1,4 @@
-"""Local WebUI with real PyTorch and SSH-connected K230 simulator backends."""
+"""Local WebUI with dynamic model registry, live CanMV K230 board sync/logs, PyTorch/ONNX, and simulator."""
 from __future__ import annotations
 
 import argparse
@@ -10,9 +10,11 @@ from contextlib import asynccontextmanager
 import csv
 from datetime import datetime, timezone
 import io
+import ipaddress
 import json
 from pathlib import Path
 import queue
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -28,14 +30,21 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from edge_export import load_inputs
+from edge_worker import audit_modules
 from embryo.data import sha256_file
 from embryo.finetune import load_finetuned
 from embryo.sampling import collate
 
+VALID_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+DEFAULT_TITLES = {
+    "gru_dt": "多帧 · MobileNetV2 + Δt-GRU",
+    "single": "单帧 · MobileNetV2 + 时间",
+}
+
 
 class RemoteSimulator:
     def __init__(self, settings):
-        self.settings = settings
+        self.settings = settings or {}
         self.process = None
         self.lock = threading.Lock()
         self.messages = queue.Queue()
@@ -63,7 +72,7 @@ class RemoteSimulator:
 
     def _next(self):
         try:
-            return self.messages.get(timeout=float(self.settings.get("timeout_seconds", 120)))
+            return self.messages.get(timeout=float((self.settings or {}).get("timeout_seconds", 120)))
         except queue.Empty:
             self.close()
             raise RuntimeError("Windows simulator timed out; check that Windows is awake and SSH is reachable")
@@ -95,16 +104,18 @@ class RemoteSimulator:
             self.close()
             raise RuntimeError(result.get("error", "Simulator did not start") + "; " + " | ".join(self.log)[-1000:])
 
-    def infer(self, model, arrays, manifest, report):
+    def infer(self, model, arrays, manifest, report, remote_dir=None):
         with self.lock:
             self.start()
             request_id = uuid.uuid4().hex
             payload = {"request_id": request_id, "model": model,
                        "variant": report["quant_type"],
-                       "checkpoint_sha256": manifest["checkpoint_sha256"],
+                       "checkpoint_sha256": manifest.get("checkpoint_sha256", ""),
                        "kmodel_sha256": report["kmodel_sha256"],
                        "inputs": [base64.b64encode(np.ascontiguousarray(a, dtype="<f4").tobytes()).decode("ascii")
                                   for a in arrays]}
+            if remote_dir:
+                payload["remote_dir"] = remote_dir
             try:
                 self.process.stdin.write(json.dumps(payload) + "\n")
                 self.process.stdin.flush()
@@ -130,52 +141,94 @@ class NoteRequest(BaseModel):
     note: str = Field(max_length=2000)
 
 
+class BoardModelItem(BaseModel):
+    id: str
+    title: str | None = None
+    input_contract: str
+    kmodel_bytes: int | None = None
+    kmodel_sha256: str | None = None
+    quant_type: str | None = "float32"
+    notes: str | None = ""
+
+
+class BoardRegisterRequest(BaseModel):
+    board_name: str = "k230_canmv_v3p0"
+    firmware: str = ""
+    nncase: str = ""
+    transport: str = "wifi"
+    ip: str = ""
+    gc_free_bytes: int | None = None
+    models: list[BoardModelItem] = Field(default_factory=list)
+
+
+class BoardLogRequest(BaseModel):
+    line: str = Field(max_length=1000)
+    level: str = "info"
+    request_id: str | None = None
+
+
+class BoardResultRequest(BaseModel):
+    request_id: str
+    model_id: str | None = None
+    logits: list[float] | None = None
+    load_ms: float | None = None
+    preprocess_ms: float | None = None
+    infer_ms: float | None = None
+    gc_free_bytes: int | None = None
+    quant_type: str | None = None
+    kmodel_sha256: str | None = None
+    kmodel_bytes: int | None = None
+    error: str | None = None
+
+
+def _resolve_artifact(base_dir: Path, raw_path: str | None) -> Path | None:
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    return p.resolve() if p.is_absolute() else (base_dir / p).resolve()
+
+
 class Workspace:
     def __init__(self, config):
         self.config = config
         self.data_root = Path(config["catalog"]).resolve().parent
         catalog = json.loads(Path(config["catalog"]).read_text(encoding="utf-8"))
         self.catalog = catalog
-        external_catalog = config.get("inference_catalog_sha256")
-        if external_catalog:
-            if (sha256_file(config["catalog"]) != external_catalog
+        self.external_catalog = config.get("inference_catalog_sha256")
+        if self.external_catalog:
+            if (sha256_file(config["catalog"]) != self.external_catalog
                     or catalog.get("purpose") != "official_test_demo_only"
                     or not catalog.get("not_for_calibration")):
                 raise ValueError("Official test inference catalog identity or purpose mismatch")
         self.samples = {s["id"]: s for s in catalog["samples"]
-                        if s["split"] == ("test" if external_catalog else "validation")}
+                        if s["split"] == ("test" if self.external_catalog else "validation")}
         if not self.samples:
             raise ValueError("No development validation examples")
         self.root = Path(config["models"]).resolve()
+        self.registry_root = Path(config.get("models_registry", self.root / "registry")).resolve()
         self.output = Path(config["history"]).resolve()
         self.output.parent.mkdir(parents=True, exist_ok=True)
         self.remote_config = config.get("remote") or {}
         self.remote = RemoteSimulator(self.remote_config)
+        self.model_lock = threading.Lock()
         self.loaded = {}
+        self.onnx_sessions = {}
         self.jobs = {}
         self.job_lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.token = secrets.token_urlsafe(32)
-        self.manifests, self.reports = {}, {}
-        for name in ("single", "gru_dt"):
-            d = self.root / name
-            m = json.loads((d / "manifest.json").read_text())
-            if not external_catalog and m.get("catalog_sha256") and sha256_file(config["catalog"]) != m["catalog_sha256"]:
-                raise ValueError("Development catalog differs from exported model")
-            checkpoint = Path(config["checkpoints"][name])
-            if sha256_file(checkpoint) != m["checkpoint_sha256"]:
-                raise ValueError(f"Checkpoint changed: {name}")
-            self.manifests[name] = m
-            report_path = d / "conversion_report.json"
-            if report_path.exists():
-                r = json.loads(report_path.read_text())
-                if (r["checkpoint_sha256"] != m["checkpoint_sha256"]
-                        or r["onnx_sha256"] != m["onnx_sha256"]
-                        or not r["complete"]):
-                    raise ValueError("Conversion report identity mismatch")
-                if sha256_file(d / "model.kmodel") != r["kmodel_sha256"]:
-                    raise ValueError("Local kmodel changed")
-                self.reports[name] = r
+
+        # Live CanMV K230 board state, reported models, task queue, and log buffer
+        self.board_lock = threading.Lock()
+        self.board_reported_models: dict[str, dict] = {}
+        self.board_info: dict = {"online": False, "last_seen": None, "models": []}
+        self.board_logs = deque(maxlen=250)
+        self.board_log_seq = 0
+        self.board_task_queue: queue.Queue = queue.Queue()
+        self.board_pending: dict[str, dict] = {}
+
+        self.manifests, self.reports, self.model_specs = {}, {}, {}
+        self.reload_models(initial=True)
         # Verify images, timestamps, and the exact selection used for conversion.
         for sample in self.samples.values():
             frames = sample["frames"]
@@ -195,6 +248,434 @@ class Workspace:
             db.execute("CREATE TABLE IF NOT EXISTS predictions (id TEXT PRIMARY KEY, created TEXT, payload TEXT, note TEXT DEFAULT '')")
         torch.set_num_threads(4)
 
+    def append_board_log(self, line: str, level: str = "info", request_id: str | None = None):
+        with self.board_lock:
+            self.board_log_seq += 1
+            entry = {
+                "seq": self.board_log_seq,
+                "ts": datetime.now().strftime("%H:%M:%S.%f")[:-3],
+                "level": level,
+                "request_id": request_id,
+                "line": line.strip()[:1000],
+            }
+            self.board_logs.append(entry)
+            if self.board_info.get("last_seen") is not None:
+                self.board_info["last_seen"] = time.time()
+            return entry
+
+    def is_board_online(self) -> bool:
+        last = self.board_info.get("last_seen")
+        if last is None:
+            return False
+        ttl = float(self.config.get("board_ttl_seconds", 45))
+        return (time.time() - last) <= ttl
+
+    def _load_builtin_model(self, name: str):
+        d = self.root / name
+        m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        if not self.external_catalog and m.get("catalog_sha256") and sha256_file(self.config["catalog"]) != m["catalog_sha256"]:
+            raise ValueError("Development catalog differs from exported model")
+        checkpoint = Path(self.config["checkpoints"][name]).resolve()
+        if sha256_file(checkpoint) != m["checkpoint_sha256"]:
+            raise ValueError(f"Checkpoint changed: {name}")
+        onnx_path = d / "model.onnx"
+        has_onnx = onnx_path.exists()
+        if has_onnx and m.get("onnx_sha256") and sha256_file(onnx_path) != m["onnx_sha256"]:
+            raise ValueError(f"ONNX changed: {name}")
+        report = None
+        report_path = d / "conversion_report.json"
+        if report_path.exists():
+            r = json.loads(report_path.read_text(encoding="utf-8"))
+            if (r["checkpoint_sha256"] != m["checkpoint_sha256"]
+                    or r["onnx_sha256"] != m["onnx_sha256"]
+                    or not r["complete"]):
+                raise ValueError("Conversion report identity mismatch")
+            if sha256_file(d / "model.kmodel") != r["kmodel_sha256"]:
+                raise ValueError("Local kmodel changed")
+            report = r
+        backends = ["pytorch"]
+        if has_onnx:
+            backends.append("onnx")
+        if report is not None:
+            backends.extend(["simulator", "compare"])
+        spec = {
+            "id": name,
+            "title": DEFAULT_TITLES.get(name, name),
+            "source": "builtin",
+            "input_contract": name,
+            "directory": str(d),
+            "checkpoint_path": str(checkpoint),
+            "checkpoint_sha256": m["checkpoint_sha256"],
+            "onnx_path": str(onnx_path) if has_onnx else None,
+            "onnx_sha256": m.get("onnx_sha256"),
+            "kmodel_path": str(d / "model.kmodel") if (d / "model.kmodel").exists() else None,
+            "kmodel_sha256": report["kmodel_sha256"] if report else None,
+            "kmodel_bytes": report.get("kmodel_bytes") if report else None,
+            "quant_type": report.get("quant_type", "float32") if report else None,
+            "remote_dir": None,
+            "supported_backends": backends,
+            "on_board": False,
+            "notes": "保留基准模型",
+        }
+        return m, report, spec
+
+    def _load_card_model(self, directory: Path):
+        card_path = directory / "model_card.json"
+        card = json.loads(card_path.read_text(encoding="utf-8"))
+        model_id = card.get("id", directory.name)
+        if model_id != directory.name or not VALID_MODEL_ID.match(model_id):
+            raise ValueError(f"Invalid model id in {card_path}: {model_id}")
+        if model_id in ("single", "gru_dt"):
+            raise ValueError(f"Model id {model_id} is reserved for baseline models")
+        contract = card.get("input_contract")
+        if contract not in ("single", "gru_dt"):
+            raise ValueError(f"Unsupported input_contract in {card_path}: {contract}")
+
+        ckpt_path = _resolve_artifact(directory, card.get("checkpoint"))
+        ckpt_sha = None
+        if ckpt_path is not None:
+            if not ckpt_path.exists():
+                if card.get("optional_checkpoint", False):
+                    ckpt_path = None
+                else:
+                    raise ValueError(f"Missing checkpoint for {model_id}: {ckpt_path}")
+            else:
+                ckpt_sha = sha256_file(ckpt_path)
+                if card.get("checkpoint_sha256") and card["checkpoint_sha256"] != ckpt_sha:
+                    raise ValueError(f"Checkpoint hash mismatch for {model_id}")
+
+        onnx_default = "model.onnx" if (directory / "model.onnx").exists() else None
+        onnx_path = _resolve_artifact(directory, card.get("onnx", onnx_default))
+        onnx_sha = None
+        if onnx_path is not None:
+            if not onnx_path.exists():
+                raise ValueError(f"Missing ONNX file for {model_id}: {onnx_path}")
+            onnx_sha = sha256_file(onnx_path)
+            if card.get("onnx_sha256") and card["onnx_sha256"] != onnx_sha:
+                raise ValueError(f"ONNX hash mismatch for {model_id}")
+
+        kmodel_default = "model.kmodel" if (directory / "model.kmodel").exists() else None
+        kmodel_path = _resolve_artifact(directory, card.get("kmodel", kmodel_default))
+        kmodel_sha, kmodel_bytes, mod_audit = None, None, None
+        if kmodel_path is not None:
+            if not kmodel_path.exists():
+                raise ValueError(f"Missing kmodel file for {model_id}: {kmodel_path}")
+            raw_kmodel = kmodel_path.read_bytes()
+            kmodel_sha = sha256_file(kmodel_path)
+            kmodel_bytes = len(raw_kmodel)
+            if card.get("kmodel_sha256") and card["kmodel_sha256"] != kmodel_sha:
+                raise ValueError(f"kmodel hash mismatch for {model_id}")
+            try:
+                mod_audit = audit_modules(raw_kmodel)
+            except ValueError:
+                mod_audit = None
+
+        report = None
+        rep_default = "conversion_report.json" if (directory / "conversion_report.json").exists() else None
+        rep_path = _resolve_artifact(directory, card.get("conversion_report", rep_default))
+        if rep_path is not None and rep_path.exists():
+            r = json.loads(rep_path.read_text(encoding="utf-8"))
+            if kmodel_sha and r.get("kmodel_sha256") and r["kmodel_sha256"] != kmodel_sha:
+                raise ValueError(f"Conversion report kmodel hash mismatch for {model_id}")
+            report = r
+        elif kmodel_sha is not None and card.get("remote_dir"):
+            report = {
+                "complete": True,
+                "target": "k230",
+                "quant_type": card.get("quant_type", "float32"),
+                "w_quant_type": card.get("w_quant_type"),
+                "kmodel_sha256": kmodel_sha,
+                "kmodel_bytes": kmodel_bytes,
+                "module_audit": mod_audit,
+                "execution_scope": card.get("execution_scope", "Dynamic registered K230 kmodel"),
+            }
+
+        remote_dir = card.get("remote_dir")
+        if remote_dir is not None and not VALID_MODEL_ID.match(remote_dir):
+            raise ValueError(f"Invalid remote_dir for {model_id}: {remote_dir}")
+
+        has_local_ref = (ckpt_path is not None) or (onnx_path is not None)
+        has_sim = (report is not None) and bool(remote_dir or report.get("kmodel_sha256"))
+        backends = []
+        if ckpt_path is not None:
+            backends.append("pytorch")
+        if onnx_path is not None:
+            backends.append("onnx")
+        if has_sim and remote_dir:
+            backends.append("simulator")
+            if has_local_ref:
+                backends.append("compare")
+        if not backends and kmodel_sha is None:
+            raise ValueError(f"Model {model_id} has no runnable artifact (checkpoint, onnx, or kmodel)")
+
+        base_manifest = self.manifests.get(contract, {})
+        manifest = {
+            "model": model_id,
+            "input_contract": contract,
+            "checkpoint_sha256": ckpt_sha or (f"onnx:{onnx_sha}" if onnx_sha else f"kmodel:{kmodel_sha}"),
+            "onnx_sha256": onnx_sha,
+            "kmodel_sha256": kmodel_sha,
+            "time_definition": card.get("time_definition", base_manifest.get("time_definition")),
+            "metadata": card.get("metadata", base_manifest.get("metadata")) if contract == "gru_dt" else None,
+            "preprocess": card.get("preprocess", base_manifest.get("preprocess")),
+        }
+        spec = {
+            "id": model_id,
+            "title": card.get("title", f"{model_id} ({contract})"),
+            "source": "registry",
+            "input_contract": contract,
+            "directory": str(directory),
+            "checkpoint_path": str(ckpt_path) if ckpt_path else None,
+            "checkpoint_sha256": ckpt_sha,
+            "onnx_path": str(onnx_path) if onnx_path else None,
+            "onnx_sha256": onnx_sha,
+            "kmodel_path": str(kmodel_path) if kmodel_path else None,
+            "kmodel_sha256": kmodel_sha,
+            "kmodel_bytes": kmodel_bytes,
+            "module_audit": mod_audit,
+            "quant_type": card.get("quant_type", report.get("quant_type") if report else None),
+            "w_quant_type": card.get("w_quant_type", report.get("w_quant_type") if report else None),
+            "remote_dir": remote_dir,
+            "supported_backends": backends,
+            "on_board": False,
+            "notes": card.get("notes", ""),
+        }
+        return manifest, report, spec
+
+    def _merge_board_models_locked(self, manifests: dict, specs: dict):
+        for mid, bitem in self.board_reported_models.items():
+            contract = bitem["input_contract"]
+            if mid in specs:
+                spec = specs[mid]
+                spec["on_board"] = True
+                spec["board_kmodel_bytes"] = bitem.get("kmodel_bytes")
+                spec["board_kmodel_sha256"] = bitem.get("kmodel_sha256")
+                spec["board_quant_type"] = bitem.get("quant_type")
+                if "k230_board" not in spec["supported_backends"]:
+                    spec["supported_backends"].append("k230_board")
+                has_local_ref = ("pytorch" in spec["supported_backends"]) or ("onnx" in spec["supported_backends"])
+                if has_local_ref and "compare_board" not in spec["supported_backends"]:
+                    spec["supported_backends"].append("compare_board")
+            else:
+                base_m = manifests.get(contract, {})
+                b_sha = bitem.get("kmodel_sha256") or f"board:{mid}:{bitem.get('kmodel_bytes', 0)}"
+                manifests[mid] = {
+                    "model": mid,
+                    "input_contract": contract,
+                    "checkpoint_sha256": f"kmodel:{b_sha}",
+                    "kmodel_sha256": bitem.get("kmodel_sha256"),
+                    "time_definition": base_m.get("time_definition"),
+                    "metadata": base_m.get("metadata") if contract == "gru_dt" else None,
+                    "preprocess": base_m.get("preprocess"),
+                }
+                raw_title = bitem.get("title") or mid
+                specs[mid] = {
+                    "id": mid,
+                    "title": raw_title if "K230" in raw_title else f"[K230板端] {raw_title}",
+                    "source": "k230_board",
+                    "input_contract": contract,
+                    "directory": None,
+                    "checkpoint_path": None,
+                    "checkpoint_sha256": None,
+                    "onnx_path": None,
+                    "onnx_sha256": None,
+                    "kmodel_path": None,
+                    "kmodel_sha256": bitem.get("kmodel_sha256"),
+                    "kmodel_bytes": bitem.get("kmodel_bytes"),
+                    "quant_type": bitem.get("quant_type", "float32"),
+                    "remote_dir": None,
+                    "supported_backends": ["k230_board"],
+                    "on_board": True,
+                    "board_kmodel_bytes": bitem.get("kmodel_bytes"),
+                    "board_kmodel_sha256": bitem.get("kmodel_sha256"),
+                    "board_quant_type": bitem.get("quant_type", "float32"),
+                    "notes": bitem.get("notes") or "由K230开发板实时上报，无需本机预存配置",
+                }
+
+    def reload_models(self, initial: bool = False):
+        with self.model_lock:
+            new_manifests, new_reports, new_specs = {}, {}, {}
+            for name in ("single", "gru_dt"):
+                m, r, spec = self._load_builtin_model(name)
+                new_manifests[name] = m
+                new_specs[name] = spec
+                if r is not None:
+                    new_reports[name] = r
+
+            prev_manifests = self.manifests
+            self.manifests = new_manifests
+            try:
+                candidate_dirs = []
+                if self.root.exists():
+                    for child in sorted(self.root.iterdir()):
+                        if child.is_dir() and child.name not in ("single", "gru_dt", "registry") and (child / "model_card.json").exists():
+                            candidate_dirs.append(child)
+                if self.registry_root.exists():
+                    for child in sorted(self.registry_root.iterdir()):
+                        if child.is_dir() and (child / "model_card.json").exists():
+                            candidate_dirs.append(child)
+
+                seen_dynamic = set()
+                for folder in candidate_dirs:
+                    m, r, spec = self._load_card_model(folder)
+                    mid = spec["id"]
+                    if mid in seen_dynamic:
+                        raise ValueError(f"Duplicate registered model id: {mid}")
+                    seen_dynamic.add(mid)
+                    new_manifests[mid] = m
+                    new_specs[mid] = spec
+                    if r is not None:
+                        new_reports[mid] = r
+
+                self._merge_board_models_locked(new_manifests, new_specs)
+            except Exception:
+                self.manifests = prev_manifests
+                raise
+
+            for mid in list(self.loaded):
+                old_spec = self.model_specs.get(mid)
+                new_spec = new_specs.get(mid)
+                if not new_spec or (old_spec and old_spec.get("checkpoint_sha256") != new_spec.get("checkpoint_sha256")):
+                    self.loaded.pop(mid, None)
+            for mid in list(self.onnx_sessions):
+                old_spec = self.model_specs.get(mid)
+                new_spec = new_specs.get(mid)
+                if not new_spec or (old_spec and old_spec.get("onnx_sha256") != new_spec.get("onnx_sha256")):
+                    self.onnx_sessions.pop(mid, None)
+
+            self.manifests = new_manifests
+            self.reports = new_reports
+            self.model_specs = new_specs
+            return {
+                "models": list(self.manifests),
+                "model_specs": self.model_specs,
+                "reports": self.reports,
+            }
+
+    def register_board(self, req: BoardRegisterRequest, client_ip: str = ""):
+        validated = {}
+        for item in req.models:
+            if not VALID_MODEL_ID.match(item.id):
+                raise ValueError(f"Invalid board model id: {item.id}")
+            if item.input_contract not in ("single", "gru_dt"):
+                raise ValueError(f"Unsupported board input_contract for {item.id}: {item.input_contract}")
+            validated[item.id] = item.model_dump()
+        with self.board_lock:
+            self.board_reported_models = validated
+            self.board_info = {
+                "online": True,
+                "board_name": req.board_name,
+                "firmware": req.firmware,
+                "nncase": req.nncase,
+                "transport": req.transport,
+                "ip": req.ip or client_ip,
+                "gc_free_bytes": req.gc_free_bytes,
+                "last_seen": time.time(),
+                "models": list(validated.keys()),
+            }
+        reloaded = self.reload_models(initial=False)
+        self.append_board_log(
+            f"开发板已同步 ({req.board_name} | {req.transport} | nncase {req.nncase})，上报模型 {len(validated)} 个：{', '.join(validated.keys()) or '无'}"
+        )
+        return {"registered": len(validated), "models": reloaded["models"], "model_specs": reloaded["model_specs"]}
+
+    def poll_board_task(self, wait_seconds: float = 0.0):
+        with self.board_lock:
+            if self.board_info.get("last_seen") is not None:
+                self.board_info["last_seen"] = time.time()
+        try:
+            if wait_seconds > 0:
+                task = self.board_task_queue.get(timeout=min(wait_seconds, 15.0))
+            else:
+                task = self.board_task_queue.get_nowait()
+            return {"task": task}
+        except queue.Empty:
+            return {"task": None}
+
+    def complete_board_task(self, req: BoardResultRequest):
+        with self.board_lock:
+            if self.board_info.get("last_seen") is not None:
+                self.board_info["last_seen"] = time.time()
+            slot = self.board_pending.get(req.request_id)
+        if slot is None:
+            raise KeyError(f"Unknown or expired board request_id: {req.request_id}")
+        slot["response"] = req.model_dump()
+        slot["event"].set()
+        if req.error:
+            self.append_board_log(f"推理失败 [{req.request_id[:8]}]: {req.error}", level="error", request_id=req.request_id)
+        else:
+            self.append_board_log(
+                f"推理完成 [{req.model_id or ''}] logits={req.logits} | pre={req.preprocess_ms}ms infer={req.infer_ms}ms",
+                request_id=req.request_id,
+            )
+        return {"accepted": True}
+
+    def infer_k230_board(self, name: str, contract: str, sample: dict, args):
+        if not self.is_board_online():
+            raise RuntimeError("CanMV K230 开发板当前未在线，请先在开发板运行上报脚本或串口桥接")
+        request_id = uuid.uuid4().hex
+        total_frames = len(sample["frames"])
+        indices = [total_frames - 1] if contract == "single" else list(range(total_frames))
+        frame_urls = [f"/api/image/{sample['id']}/{i}" for i in indices]
+        task = {
+            "request_id": request_id,
+            "sample_id": sample["id"],
+            "track_id": sample["track_id"],
+            "model_id": name,
+            "input_contract": contract,
+            "current_time_days": float(args[1][0, 0].item()),
+            "metadata": args[2][0].tolist() if contract == "gru_dt" else None,
+            "frame_urls": frame_urls,
+        }
+        ev = threading.Event()
+        slot = {"event": ev, "response": None}
+        with self.board_lock:
+            self.board_pending[request_id] = slot
+        self.append_board_log(
+            f"下发任务 [{request_id[:8]}] -> 模型={name} ({contract}) 样本={sample['track_id']} 帧数={len(frame_urls)}",
+            request_id=request_id,
+        )
+        self.board_task_queue.put(task)
+        timeout_s = float(self.config.get("board_timeout_seconds", 240))
+        try:
+            if not ev.wait(timeout=timeout_s):
+                raise RuntimeError(f"等待 K230 开发板返回结果超时（>{int(timeout_s)}s）")
+            resp = slot["response"] or {}
+            if resp.get("error"):
+                raise RuntimeError(f"K230 板端报错: {resp['error']}")
+            logits = resp.get("logits")
+            if not isinstance(logits, list) or len(logits) != 2:
+                raise RuntimeError("K230 返回的 logits 格式无效")
+            spec = self.model_specs[name]
+            qtype = resp.get("quant_type") or spec.get("board_quant_type") or spec.get("quant_type") or "float32"
+            return {
+                "logits": [float(logits[0]), float(logits[1])],
+                "execution": f"CanMV K230 实物开发板 ({self.board_info.get('board_name', 'K230')} · nncase {self.board_info.get('nncase', '')})",
+                "quant_type": qtype,
+                "kmodel_sha256": resp.get("kmodel_sha256") or spec.get("board_kmodel_sha256") or spec.get("kmodel_sha256") or "",
+                "board_infer_ms": resp.get("infer_ms"),
+                "board_preprocess_ms": resp.get("preprocess_ms"),
+                "board_load_ms": resp.get("load_ms"),
+                "gc_free_bytes": resp.get("gc_free_bytes"),
+            }
+        finally:
+            with self.board_lock:
+                self.board_pending.pop(request_id, None)
+
+    def board_status_snapshot(self, since_seq: int = 0):
+        with self.board_lock:
+            info = dict(self.board_info)
+            info["online"] = self.is_board_online()
+            logs = [e for e in self.board_logs if e["seq"] > since_seq]
+            latest_seq = self.board_log_seq
+        return {
+            "board": info,
+            "logs": logs,
+            "latest_seq": latest_seq,
+            "models": list(self.manifests),
+            "model_specs": self.model_specs,
+        }
+
     def close(self):
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.remote.close()
@@ -203,18 +684,42 @@ class Workspace:
         return sqlite3.connect(self.output, timeout=10)
 
     def reference(self, name, args, sample):
+        spec = self.model_specs[name]
+        ckpt_path = spec.get("checkpoint_path")
+        if not ckpt_path:
+            raise ValueError(f"Model {name} has no PyTorch checkpoint")
         if name not in self.loaded:
-            if sha256_file(self.config["checkpoints"][name]) != self.manifests[name]["checkpoint_sha256"]:
-                raise ValueError("Reference checkpoint changed since startup")
-            self.loaded[name] = load_finetuned(self.config["checkpoints"][name], "cpu")[:2]
+            if sha256_file(ckpt_path) != spec["checkpoint_sha256"]:
+                raise ValueError("Reference checkpoint changed since last scan")
+            self.loaded[name] = load_finetuned(ckpt_path, "cpu")[:2]
         backbone, head = self.loaded[name]
+        contract = spec["input_contract"]
         with torch.inference_mode():
             features = backbone(args[0]).numpy()
-            frames = sample["frames"][-1:] if name == "single" else sample["frames"]
+            frames = sample["frames"][-1:] if contract == "single" else sample["frames"]
             batch = collate(features, [{"indices": list(range(len(frames))),
                                        "selected_times_s": [f["relative_time_s"] for f in frames],
                                        "time_s": sample["relative_time_s"]}], "cpu", 4)
             return head(*batch[:4])[0].tolist()
+
+    def run_onnx(self, name, args):
+        import onnxruntime as ort
+        spec = self.model_specs[name]
+        onnx_path = spec.get("onnx_path")
+        if not onnx_path:
+            raise ValueError(f"Model {name} has no ONNX artifact")
+        if name not in self.onnx_sessions:
+            if sha256_file(onnx_path) != spec["onnx_sha256"]:
+                raise ValueError("ONNX file changed since last scan")
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 4
+            self.onnx_sessions[name] = ort.InferenceSession(onnx_path, opts, providers=["CPUExecutionProvider"])
+        session = self.onnx_sessions[name]
+        contract = spec["input_contract"]
+        input_names = ["images", "current_time"] + (["metadata"] if contract != "single" else [])
+        feed = {k: v.numpy() for k, v in zip(input_names, args)}
+        out = session.run(None, feed)[0]
+        return out[0].tolist()
 
     def run(self, job_id, request):
         with self.job_lock:
@@ -222,18 +727,39 @@ class Workspace:
         try:
             sample = self.samples[request.sample_id]
             name = request.model
+            spec = self.model_specs[name]
+            contract = spec["input_contract"]
             started = time.perf_counter()
-            args = load_inputs(sample, self.data_root, name)
+            args = load_inputs(sample, self.data_root, contract)
+            if request.backend == "compare":
+                ref_backend = "pytorch" if spec.get("checkpoint_path") else "onnx"
+                backends = [ref_backend, "simulator"]
+            elif request.backend == "compare_board":
+                ref_backend = "pytorch" if spec.get("checkpoint_path") else "onnx"
+                backends = [ref_backend, "k230_board"]
+            else:
+                backends = [request.backend]
             values = []
-            for backend in (["pytorch", "simulator"] if request.backend == "compare" else [request.backend]):
+            for backend in backends:
                 start = time.perf_counter()
                 details = {}
                 if backend == "pytorch":
                     logits = self.reference(name, args, sample)
                     details["execution"] = "Mac CPU · PyTorch"
+                elif backend == "onnx":
+                    logits = self.run_onnx(name, args)
+                    details["execution"] = "Mac CPU · ONNX Runtime"
+                elif backend == "k230_board":
+                    details = self.infer_k230_board(name, contract, sample, args)
+                    logits = details.pop("logits")
                 else:
-                    details = self.remote.infer(name, [v.numpy() for v in args],
-                                                self.manifests[name], self.reports[name])
+                    details = self.remote.infer(
+                        contract if spec["source"] == "builtin" else name,
+                        [v.numpy() for v in args],
+                        self.manifests[name],
+                        self.reports[name],
+                        remote_dir=spec.get("remote_dir"),
+                    )
                     logits = details.pop("logits")
                     details["execution"] = "Windows · nncase K230 PC Simulator"
                     details["execution_scope"] = self.reports[name].get("execution_scope")
@@ -250,17 +776,19 @@ class Workspace:
             result = {"id": job_id, "created": datetime.now(timezone.utc).isoformat(),
                       "sample_id": sample["id"], "track_id": sample["track_id"],
                       "relative_time_s": sample["relative_time_s"], "model": name,
+                      "model_title": spec["title"],
+                      "input_contract": contract,
                       "checkpoint_sha256": self.manifests[name]["checkpoint_sha256"],
-                      "selected_frames": sample["frames"][-1:] if name == "single" else sample["frames"],
+                      "selected_frames": sample["frames"][-1:] if contract == "single" else sample["frames"],
                       "label": sample["label"], "split": sample["split"],
                       "annotation_source": self.catalog.get("annotation_source", "matvey_relabel_json"),
                       "label_definition": self.catalog.get("label_definition", "official manual/time-rule-derived relabel"),
                       "catalog_sha256": sha256_file(self.config["catalog"]),
                       "time_definition": "elapsed since original well acquisition, not hpf",
                       "time_normalization": self.manifests[name].get("time_definition"),
-                      "sequence_metadata": self.manifests[name].get("metadata") if name == "gru_dt" else None,
+                      "sequence_metadata": self.manifests[name].get("metadata") if contract == "gru_dt" else None,
                       "preprocess": self.manifests[name].get("preprocess"),
-                      "input_window_s": [sample["frames"][-1 if name == "single" else 0]["relative_time_s"],
+                      "input_window_s": [sample["frames"][-1 if contract == "single" else 0]["relative_time_s"],
                                          sample["relative_time_s"]],
                       "score_interpretation": "NORMAL/NODAL class scores, not hatch probability",
                       "elapsed_seconds": time.perf_counter()-started, "results": values}
@@ -279,6 +807,24 @@ class Workspace:
         with self.db() as db:
             rows = db.execute("SELECT payload,note FROM predictions ORDER BY created DESC").fetchall()
         return [dict(json.loads(payload), note=note) for payload, note in rows]
+
+
+def _check_board_origin(request: Request, config: dict):
+    secret = config.get("board_secret")
+    if secret:
+        if not secrets.compare_digest(request.headers.get("x-board-key", ""), str(secret)):
+            raise HTTPException(403, "Invalid X-Board-Key")
+        return
+    host = request.client.host if request.client else ""
+    if host in ("testclient", "localhost", "127.0.0.1", "::1"):
+        return
+    try:
+        addr = ipaddress.ip_address(host)
+        if addr.is_loopback or addr.is_private or addr.is_link_local:
+            return
+    except ValueError:
+        pass
+    raise HTTPException(403, "Board endpoints are restricted to local/LAN origins")
 
 
 def create_app(config):
@@ -312,7 +858,57 @@ def create_app(config):
                 "reports": workspace.reports,
                 "remote_host": workspace.remote_config.get("host", ""),
                 "quantized_reports": config.get("quantized_reports", {}),
-                "models": list(workspace.manifests)}
+                "models": list(workspace.manifests),
+                "model_specs": workspace.model_specs,
+                "registry_dir": str(workspace.registry_root),
+                "board": dict(workspace.board_info, online=workspace.is_board_online())}
+
+    @app.post("/api/models/reload")
+    def reload_models(request: Request):
+        authorize(request)
+        try:
+            return workspace.reload_models(initial=False)
+        except Exception as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/board/register")
+    def board_register(data: BoardRegisterRequest, request: Request):
+        _check_board_origin(request, config)
+        try:
+            client_ip = request.client.host if request.client else ""
+            return workspace.register_board(data, client_ip=client_ip)
+        except Exception as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/board/poll")
+    def board_poll(request: Request, wait: float = 0.0):
+        _check_board_origin(request, config)
+        return workspace.poll_board_task(wait_seconds=wait)
+
+    @app.post("/api/board/log")
+    def board_log(data: BoardLogRequest, request: Request):
+        _check_board_origin(request, config)
+        entry = workspace.append_board_log(data.line, level=data.level, request_id=data.request_id)
+        return {"ok": True, "seq": entry["seq"]}
+
+    @app.post("/api/board/result")
+    def board_result(data: BoardResultRequest, request: Request):
+        _check_board_origin(request, config)
+        try:
+            return workspace.complete_board_task(data)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+
+    @app.get("/api/board/status")
+    def board_status(since: int = 0):
+        return workspace.board_status_snapshot(since_seq=since)
+
+    @app.post("/api/board/logs/clear")
+    def board_clear_logs(request: Request):
+        authorize(request)
+        with workspace.board_lock:
+            workspace.board_logs.clear()
+        return {"cleared": True}
 
     @app.get("/api/image/{sample_id}/{index}")
     def image(sample_id: str, index: int):
@@ -326,12 +922,18 @@ def create_app(config):
         authorize(request)
         if data.sample_id not in workspace.samples or data.model not in workspace.manifests:
             raise HTTPException(400, "Unknown sample or model")
-        if data.model not in workspace.samples[data.sample_id].get("available_models", ["single", "gru_dt"]):
+        spec = workspace.model_specs[data.model]
+        contract = spec["input_contract"]
+        if contract not in workspace.samples[data.sample_id].get("available_models", ["single", "gru_dt"]):
             raise HTTPException(400, "The selected frame has insufficient history for this model")
-        if data.backend not in ("pytorch", "simulator", "compare"):
+        if data.backend not in ("pytorch", "onnx", "simulator", "compare", "k230_board", "compare_board"):
             raise HTTPException(400, "Unknown backend")
-        if data.backend != "pytorch" and data.model not in workspace.reports:
+        if data.backend in ("simulator", "compare") and data.model not in workspace.reports:
             raise HTTPException(409, "This model has no verified simulator artifact")
+        if data.backend not in spec["supported_backends"]:
+            raise HTTPException(409, f"Backend '{data.backend}' is not available for model '{data.model}'")
+        if data.backend in ("k230_board", "compare_board") and not workspace.is_board_online():
+            raise HTTPException(409, "CanMV K230 开发板当前离线，请先运行板端连接脚本")
         with workspace.job_lock:
             if sum(j["state"] in ("queued", "running") for j in workspace.jobs.values()) >= 4:
                 raise HTTPException(429, "The inference queue is full")
@@ -377,7 +979,6 @@ def create_app(config):
                          "time_definition", "time_normalization", "input_window_s", "selected_frames",
                          "reference_label", "annotation_source", "inference_catalog_sha256"])
         for row in workspace.history():
-            # Avoid spreadsheet formulas when a human-written note is exported.
             note = row["note"]
             if note.lstrip().startswith(("=", "+", "-", "@")):
                 note = "'" + note
