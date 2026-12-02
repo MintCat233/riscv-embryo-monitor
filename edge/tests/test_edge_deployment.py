@@ -158,6 +158,26 @@ class WebWorkflowTest(unittest.TestCase):
         else:
             self.assertEqual(response.status_code, 503)
 
+    def test_offline_config_without_remote_allows_pytorch_and_reports_simulator_error(self):
+        offline_config = dict(self.config)
+        offline_config.pop("remote", None)
+        app = create_app(offline_config)
+        with TestClient(app) as client:
+            cfg = client.get("/api/config").json()
+            self.assertEqual(cfg["remote_host"], "")
+            headers = {"x-session-token": cfg["token"]}
+            resp = client.post("/api/predict", json={"sample_id": "validation-1",
+                               "model": "single", "backend": "simulator"}, headers=headers)
+            self.assertEqual(resp.status_code, 202)
+            job_id = resp.json()["id"]
+            for _ in range(100):
+                state = client.get("/api/jobs/" + job_id).json()
+                if state["state"] in ("complete", "failed"):
+                    break
+                time.sleep(.02)
+            self.assertEqual(state["state"], "failed")
+            self.assertIn("not configured", state["error"])
+
     def test_future_frame_and_changed_crop_rejected(self):
         path = Path(self.config["catalog"])
         data = json.loads(path.read_text())

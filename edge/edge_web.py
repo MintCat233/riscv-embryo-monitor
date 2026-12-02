@@ -71,7 +71,10 @@ class RemoteSimulator:
     def start(self):
         if self.process is not None and self.process.poll() is None:
             return
-        s = self.settings
+        s = self.settings or {}
+        required = ("host", "identity", "known_hosts", "python", "worker", "root", "dotnet")
+        if not all(s.get(key) for key in required):
+            raise RuntimeError("Windows SSH simulator is not configured in web-config.json")
         def quote(value):
             return "'" + str(value).replace("'", "''") + "'"
         command = "& " + quote(s["python"]) + " -u " + quote(s["worker"]) + " serve --root " + quote(s["root"])
@@ -146,7 +149,8 @@ class Workspace:
         self.root = Path(config["models"]).resolve()
         self.output = Path(config["history"]).resolve()
         self.output.parent.mkdir(parents=True, exist_ok=True)
-        self.remote = RemoteSimulator(config["remote"])
+        self.remote_config = config.get("remote") or {}
+        self.remote = RemoteSimulator(self.remote_config)
         self.loaded = {}
         self.jobs = {}
         self.job_lock = threading.Lock()
@@ -306,7 +310,7 @@ def create_app(config):
                 "dataset": {k:workspace.catalog.get(k) for k in
                             ("source", "source_doi", "annotation_source", "label_definition", "purpose")},
                 "reports": workspace.reports,
-                "remote_host": config["remote"]["host"],
+                "remote_host": workspace.remote_config.get("host", ""),
                 "quantized_reports": config.get("quantized_reports", {}),
                 "models": list(workspace.manifests)}
 

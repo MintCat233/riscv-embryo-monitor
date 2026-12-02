@@ -146,7 +146,7 @@ export function EmbryoWorkspace() {
           : (cfg.models[0] ?? "single");
         const initialTrack = cfg.samples[0]?.track_id ?? "";
 
-        if (!cfg.reports[defaultModel]) {
+        if (!cfg.reports[defaultModel] || !cfg.remote_host) {
           setBackend("pytorch");
         }
 
