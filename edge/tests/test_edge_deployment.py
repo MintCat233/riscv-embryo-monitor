@@ -146,6 +146,17 @@ class WebWorkflowTest(unittest.TestCase):
         self.assertEqual(self.client.post("/api/predict", json=payload, headers=self.headers).status_code, 400)
         self.assertEqual(self.client.get("/api/image/validation-1/99").status_code, 404)
         self.assertEqual(self.client.get("/api/jobs/missing").status_code, 404)
+        self.assertEqual(self.client.get("/api/nonexistent").status_code, 404)
+
+    def test_nextjs_frontend_entry_route(self):
+        out_index = Path(__file__).resolve().parents[1] / "web" / "out" / "index.html"
+        response = self.client.get("/")
+        if out_index.is_file():
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("text/html", response.headers["content-type"])
+            self.assertIn("/_next/", response.text)
+        else:
+            self.assertEqual(response.status_code, 503)
 
     def test_future_frame_and_changed_crop_rejected(self):
         path = Path(self.config["catalog"])

@@ -285,8 +285,8 @@ def create_app(config):
         workspace.close()
     app = FastAPI(lifespan=lifespan)
     app.state.workspace = workspace
-    static = Path(__file__).parent / "web"
-    app.mount("/assets", StaticFiles(directory=static), name="assets")
+    web_out = (Path(__file__).parent / "web" / "out").resolve()
+    app.mount("/_next", StaticFiles(directory=web_out / "_next", check_dir=False), name="next-static")
 
     def authorize(request):
         if not secrets.compare_digest(request.headers.get("x-session-token", ""), workspace.token):
@@ -294,7 +294,10 @@ def create_app(config):
 
     @app.get("/")
     def index():
-        return FileResponse(static / "index.html")
+        entry = web_out / "index.html"
+        if not entry.is_file():
+            raise HTTPException(503, "Next.js frontend build missing. Run 'npm --prefix edge/web run build' first.")
+        return FileResponse(entry)
 
     @app.get("/api/config")
     def info():
@@ -387,6 +390,15 @@ def create_app(config):
                                  row.get("annotation_source", ""), row.get("catalog_sha256", "")])
         return Response("\ufeff"+stream.getvalue(), media_type="text/csv",
                         headers={"Content-Disposition": 'attachment; filename="embryo-results.csv"'})
+
+    @app.get("/{asset_path:path}")
+    def frontend_asset(asset_path: str):
+        if asset_path == "api" or asset_path.startswith("api/"):
+            raise HTTPException(404, "Not found")
+        candidate = (web_out / asset_path).resolve()
+        if candidate.is_relative_to(web_out) and candidate.is_file():
+            return FileResponse(candidate)
+        raise HTTPException(404, "Not found")
 
     return app
 
