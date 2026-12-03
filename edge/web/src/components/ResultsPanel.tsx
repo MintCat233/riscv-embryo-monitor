@@ -16,7 +16,7 @@ import type {
   ResultViewState,
   SampleItem,
 } from "@/types/edge";
-import { formatLabelName, formatPct } from "@/lib/format";
+import { formatLabelName, formatPct, sanitizeUiText } from "@/lib/format";
 
 interface ResultsPanelProps {
   selectedSample: SampleItem | null;
@@ -29,8 +29,8 @@ interface ResultsPanelProps {
 }
 
 const STATE_LABEL: Record<ResultViewState, string> = {
-  idle: "尚未运行",
-  running: "计算中",
+  idle: "未运行",
+  running: "运行中",
   complete: "已完成",
   history: "历史记录",
   failed: "运行失败",
@@ -41,7 +41,7 @@ function formatBackendTitle(item: BackendResult): string {
   if (item.backend === "simulator") {
     return item.quant_type === "float32" ? "K230 浮点模拟" : "K230 KPU 量化模拟";
   }
-  if (item.backend === "onnx") return "ONNX Runtime 导出模型";
+  if (item.backend === "onnx") return "ONNX Runtime 模型";
   return "PyTorch 原模型";
 }
 
@@ -67,6 +67,7 @@ export function ResultsPanel({
     }, 1000);
     return () => window.clearInterval(id);
   }, [resultState]);
+
   const targetFrame =
     selectedSample && selectedSample.frames.length > 0
       ? selectedSample.frames[selectedSample.frames.length - 1]
@@ -90,17 +91,17 @@ export function ResultsPanel({
     undefined;
 
   return (
-    <section className="min-w-0 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 shadow-[0_1px_2px_rgba(32,48,45,0.04)]">
+    <section className="min-w-0 rounded-[12px] border-[0.5px] border-[var(--line)] bg-[var(--surface)] p-5 shadow-[0_1px_2px_rgba(32,48,45,0.04)]">
       {/* Header */}
       <div className="mb-4 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Activity className="h-4 w-4 text-[var(--green)]" />
-          <h2 className="text-[15px] font-semibold text-[var(--ink)]">
+          <Activity className="h-4 w-4 shrink-0 text-[var(--green)]" />
+          <h2 className="text-[14px] font-semibold text-[var(--ink)]">
             推理结果
           </h2>
         </div>
         <span
-          className={`rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+          className={`rounded-[4px] px-2 py-0.5 text-[12px] font-medium whitespace-nowrap ${
             resultState === "failed"
               ? "bg-[var(--danger-soft)] text-[var(--danger)]"
               : resultState === "complete"
@@ -114,51 +115,51 @@ export function ResultsPanel({
         </span>
       </div>
 
-      {/* Reference Annotation / Multimodal Physical Context */}
+      {/* Reference Context */}
       {isMultimodal ? (
         selectedSample && (
-          <div className="mb-3.5 rounded-lg border border-[var(--line)] bg-[#f4f6f2] p-3">
-            <span className="block text-[11px] text-[var(--muted)]">
-              多模态物理参照
-              {targetFrame ? ` · 判定帧 LO${targetFrame.frame_index}` : ""}
-            </span>
-            <div className="mt-1.5 grid grid-cols-2 gap-2 text-xs">
+          <div className="mb-3.5 rounded-[8px] border-[0.5px] border-[var(--line)] bg-[#f4f6f2] p-3">
+            <div className="mb-2 flex items-center justify-between gap-2 text-[12px] text-[var(--muted)]">
+              <span>多模态物理参照</span>
+              {targetFrame ? (
+                <span className="tabular-nums">判定帧 LO{targetFrame.frame_index}</span>
+              ) : null}
+            </div>
+            <div className="grid grid-cols-2 gap-3 text-[12px]">
               <div>
-                <span className="block text-[10px] text-[var(--muted)]">
-                  实测水温 / 培养时长
-                </span>
-                <strong className="font-mono text-sm font-semibold text-[var(--ink)]">
-                  {(selectedSample.temp_c ?? 28.0).toFixed(1)}°C ·{" "}
+                <span className="block text-[var(--muted)]">水温 / 培养时长</span>
+                <strong className="mt-0.5 block font-mono text-[14px] font-semibold tabular-nums text-[var(--ink)]">
+                  {(selectedSample.temp_c ?? 28.0).toFixed(1)}°C /{" "}
                   {(selectedSample.relative_time_s / 3600).toFixed(1)} h
                 </strong>
               </div>
               <div>
-                <span className="block text-[10px] text-[var(--muted)]">
-                  理论发育参考 (s_env)
-                </span>
-                <strong className="font-mono text-sm font-semibold text-[var(--green)]">
+                <span className="block text-[var(--muted)]">理论发育 s_env</span>
+                <strong className="mt-0.5 block font-mono text-[14px] font-semibold tabular-nums text-[var(--green)]">
                   {selectedSample.expected_stage_h !== undefined
                     ? `${selectedSample.expected_stage_h.toFixed(1)} h`
-                    : "运行后计算"}
+                    : "待计算"}
                 </strong>
               </div>
             </div>
-            <small className="mt-1.5 block text-[10px] text-[var(--muted)]">
-              {selectedSample.is_synthetic_arrest
-                ? "反事实停滞演示样本：中后期图像冻结而时钟继续推进，预期 s_vis 明显落后于 s_env"
-                : "点击左侧“开始推理”查看视觉发育进度 s_vis、水温预期 s_env 及偏差 Δs"}
-            </small>
+            {selectedSample.is_synthetic_arrest ? (
+              <div className="mt-2 text-[12px] text-[var(--amber)]">
+                反事实停滞对照样本
+              </div>
+            ) : null}
           </div>
         )
       ) : (
         referenceLabel && (
-          <div className="mb-3.5 rounded-lg border border-[var(--line)] bg-[#f4f6f2] p-3">
-            <span className="block text-[11px] text-[var(--muted)]">
-              人工标注参照
-              {targetFrame ? ` · 判定帧 ${targetFrame.frame_index}` : ""}
-            </span>
+          <div className="mb-3.5 flex items-center justify-between gap-3 rounded-[8px] border-[0.5px] border-[var(--line)] bg-[#f4f6f2] px-3 py-2.5">
+            <div>
+              <span className="block text-[12px] text-[var(--muted)]">
+                参考标注
+                {targetFrame ? `（#${targetFrame.frame_index}）` : ""}
+              </span>
+            </div>
             <strong
-              className={`my-0.5 block text-lg font-semibold ${
+              className={`text-[14px] font-semibold ${
                 referenceLabel === "NODAL"
                   ? "text-[var(--amber)]"
                   : "text-[var(--ink)]"
@@ -166,24 +167,21 @@ export function ResultsPanel({
             >
               {referenceLabel}
             </strong>
-            <small className="block text-[10px] text-[var(--muted)]">
-              官方 matvey_relabel_json，含人工与时间规则重标注
-            </small>
           </div>
         )
       )}
 
       {/* Result Cards */}
       {resultState === "running" ? (
-        <div className="rounded-lg border border-dashed border-[var(--line-strong)] px-3 py-7 text-center text-xs text-[var(--muted)]">
-          <div className="font-medium text-[var(--ink)]">
+        <div className="rounded-[8px] border-[0.5px] border-dashed border-[var(--line-strong)] px-3 py-7 text-center text-[12px] text-[var(--muted)]">
+          <div className="font-medium tabular-nums text-[var(--ink)]">
             {isBoardBackend
-              ? `CanMV K230 实物推理中… 已耗时 ${runningSec}s`
-              : `正在推理… 已耗时 ${runningSec}s`}
+              ? `K230 实物推理中（已耗时 ${runningSec}s）`
+              : `推理中（已耗时 ${runningSec}s）`}
           </div>
           {isBoardBackend && latestBoardLog ? (
-            <div className="mt-2 truncate rounded bg-[var(--surface-subtle)] px-2 py-1 font-mono text-[10px] text-[var(--green)]">
-              最新板端进度：{latestBoardLog}
+            <div className="mt-2 truncate rounded-[6px] bg-[var(--surface-subtle)] px-2.5 py-1 font-mono text-[12px] text-[var(--green)]">
+              {latestBoardLog}
             </div>
           ) : null}
         </div>
@@ -205,10 +203,10 @@ export function ResultsPanel({
               const verdictTitle = !tempoAlert
                 ? "发育节律正常"
                 : mm && mm.residual_h > 0
-                  ? "发育超前 / 水温偏高预警"
+                  ? "发育超前预警"
                   : mm
                     ? "发育滞后 / 停育预警"
-                    : "发育节律异常告警";
+                    : "发育节律异常";
               const verdictColor = !tempoAlert
                 ? "text-[var(--green)]"
                 : mm && mm.residual_h > 0
@@ -226,9 +224,9 @@ export function ResultsPanel({
               return (
                 <article
                   key={`${activeResult.id}-${item.backend}`}
-                  className="rounded-lg border border-[var(--line)] bg-white p-3.5"
+                  className="rounded-[8px] border-[0.5px] border-[var(--line)] bg-white p-3.5"
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+                  <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--muted)]">
                     <span className="font-medium text-[var(--ink)]">
                       {title}
                     </span>
@@ -237,43 +235,43 @@ export function ResultsPanel({
                     </span>
                   </div>
 
-                  {/* 1. 节律诊断结论 */}
+                  {/* Primary Verdict */}
                   <div
-                    className={`mt-2.5 mb-2.5 text-lg font-semibold tracking-tight ${verdictColor}`}
+                    className={`mt-2 mb-3 text-[20px] font-semibold tracking-tight ${verdictColor}`}
                   >
                     {verdictTitle}
                   </div>
 
                   {mm ? (
-                    <div className="space-y-2 text-xs">
-                      {/* 2. 视觉发育进度 s_vis vs 水温预期进度 s_env */}
+                    <div className="space-y-2 text-[12px]">
+                      {/* s_vis vs s_env */}
                       <div className="grid grid-cols-2 gap-2">
-                        <div className="rounded-md bg-[var(--surface-subtle)] p-2 ring-1 ring-inset ring-[var(--line)]">
-                          <div className="text-[10px] text-[var(--muted)]">
-                            视觉发育进度 (s_vis)
+                        <div className="rounded-[6px] border-[0.5px] border-[var(--line)] bg-[var(--surface-subtle)] p-2.5">
+                          <div className="text-[var(--muted)]">
+                            视觉进度 s_vis
                           </div>
-                          <div className="font-mono text-base font-semibold text-[var(--ink)]">
+                          <div className="mt-0.5 font-mono text-[14px] font-semibold tabular-nums text-[var(--ink)]">
                             {mm.stage_vis_h.toFixed(2)} h
                           </div>
                         </div>
-                        <div className="rounded-md bg-[var(--surface-subtle)] p-2 ring-1 ring-inset ring-[var(--line)]">
-                          <div className="text-[10px] text-[var(--muted)]">
-                            水温预期 ({mm.temp_c.toFixed(1)}°C)
+                        <div className="rounded-[6px] border-[0.5px] border-[var(--line)] bg-[var(--surface-subtle)] p-2.5">
+                          <div className="text-[var(--muted)]">
+                            水温预期 s_env
                           </div>
-                          <div className="font-mono text-base font-semibold text-[var(--green)]">
+                          <div className="mt-0.5 font-mono text-[14px] font-semibold tabular-nums text-[var(--green)]">
                             {mm.stage_env_h.toFixed(2)} h
                           </div>
                         </div>
                       </div>
 
-                      {/* 3. 进度偏差 Δs 与正常允许范围 ±σ */}
-                      <div className="rounded-md bg-[var(--surface-subtle)] p-2 text-[11px] ring-1 ring-inset ring-[var(--line)]">
-                        <div className="flex items-baseline justify-between">
+                      {/* Residual & Sigma */}
+                      <div className="rounded-[6px] border-[0.5px] border-[var(--line)] bg-[var(--surface-subtle)] p-2.5">
+                        <div className="flex items-baseline justify-between gap-2">
                           <span className="text-[var(--muted)]">
-                            进度偏差 (s_vis − s_env)
+                            进度偏差 Δs
                           </span>
                           <span
-                            className={`font-mono font-semibold ${
+                            className={`font-mono text-[14px] font-semibold tabular-nums ${
                               tempoAlert
                                 ? "text-[var(--danger)]"
                                 : "text-[var(--ink)]"
@@ -283,32 +281,31 @@ export function ResultsPanel({
                             {mm.residual_h.toFixed(2)} h
                           </span>
                         </div>
-                        <div className="mt-1 text-[10px] text-[var(--muted)]">
-                          正常允许 ±{mm.sigma_h.toFixed(2)} h · 偏离{" "}
-                          <span className="font-mono text-[var(--ink)]">
-                            {(absZ ?? 0).toFixed(2)}σ
+                        <div className="mt-1 flex items-center justify-between gap-2 text-[var(--muted)]">
+                          <span className="tabular-nums">
+                            容差 ±{mm.sigma_h.toFixed(2)} h
                           </span>
-                          （超过 2.0σ 触发告警）
+                          <span className="font-mono tabular-nums text-[var(--ink)]">
+                            {(absZ ?? 0).toFixed(2)}σ（阈值 2.0σ）
+                          </span>
                         </div>
                       </div>
 
-                      {/* 4. 同阶段形态偏离（轨道 2 原型距离） */}
+                      {/* Morph Distance */}
                       {hasProto && (
-                        <div className="flex items-center justify-between rounded-md bg-[var(--surface-subtle)] px-2 py-1.5 text-[11px] ring-1 ring-inset ring-[var(--line)]">
-                          <span className="text-[var(--muted)]">
-                            同阶段形态偏离
-                          </span>
-                          <span className="flex items-center gap-1.5">
+                        <div className="flex items-center justify-between gap-2 rounded-[6px] border-[0.5px] border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-2">
+                          <span className="text-[var(--muted)]">形态偏离</span>
+                          <span className="flex items-center gap-2">
                             <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              className={`rounded-[4px] px-1.5 py-0.5 font-medium ${
                                 morphAlert
                                   ? "bg-[var(--amber-soft)] text-[var(--amber)]"
                                   : "bg-[var(--green-soft)] text-[var(--green)]"
                               }`}
                             >
-                              {morphAlert ? "形态偏离预警" : "形态正常"}
+                              {morphAlert ? "偏离预警" : "正常"}
                             </span>
-                            <span className="font-mono text-[10px] text-[var(--muted)]">
+                            <span className="font-mono tabular-nums text-[var(--muted)]">
                               {(mm.proto_cos_dist as number).toFixed(3)}
                               {mm.proto_p95
                                 ? ` / ${mm.proto_p95.toFixed(3)}`
@@ -318,23 +315,24 @@ export function ResultsPanel({
                         </div>
                       )}
 
-                      <div className="text-[10px] text-[var(--muted)]">
-                        培养时长 {mm.t_elapsed_h.toFixed(1)} h · 非线性发育倍速{" "}
-                        {mm.rate_sharpe.toFixed(3)}×
+                      <div className="flex items-center justify-between gap-2 text-[var(--muted)] tabular-nums">
+                        <span>水温 {mm.temp_c.toFixed(1)}°C</span>
+                        <span>培养 {mm.t_elapsed_h.toFixed(1)} h</span>
+                        <span>倍速 {mm.rate_sharpe.toFixed(2)}×</span>
                       </div>
                     </div>
                   ) : (
-                    <div className="space-y-2">
+                    <div className="space-y-2 text-[12px]">
                       {(
                         [
                           { key: "NORMAL" as const, label: "节律正常倾向" },
-                          { key: "NODAL" as const, label: "节律异常告警倾向" },
+                          { key: "NODAL" as const, label: "节律异常倾向" },
                         ] as const
                       ).map(({ key, label }) => {
                         const score = item.scores[key];
                         return (
                           <div key={key}>
-                            <div className="flex items-center justify-between text-[11px]">
+                            <div className="flex items-center justify-between">
                               <span className="font-medium text-[var(--ink)]">
                                 {label}
                               </span>
@@ -344,7 +342,7 @@ export function ResultsPanel({
                             </div>
                             <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[#eef2ed]">
                               <div
-                                className={`h-full rounded-full transition-all duration-300 ${
+                                className={`h-full rounded-full ${
                                   key === "NODAL"
                                     ? "bg-[#b49b74]"
                                     : "bg-[#67907c]"
@@ -357,25 +355,24 @@ export function ResultsPanel({
                           </div>
                         );
                       })}
-                      <p className="text-[10px] text-[var(--muted)]">
-                        更新开发板 board_agent_wifi.py 后即可同步展示 s_vis / s_env 发育小时数明细。
+                      <p className="text-[var(--muted)]">
+                        当前板端仅返回概率，未回传小时数明细。
                       </p>
                     </div>
                   )}
 
-                  <div className="mt-3 border-t border-[var(--line)] pt-2 text-[10px] leading-relaxed text-[var(--muted)]">
-                    <div>{item.execution}</div>
+                  <div className="mt-3 border-t-[0.5px] border-[var(--line)] pt-2 text-[12px] text-[var(--muted)]">
+                    <div>{sanitizeUiText(item.execution)}</div>
                     {item.board_infer_ms !== undefined &&
                       item.board_infer_ms !== null && (
-                        <div>
-                          板端预处理{" "}
+                        <div className="mt-0.5 tabular-nums">
                           {item.board_preprocess_ms !== undefined &&
                           item.board_preprocess_ms !== null
-                            ? `${Math.round(item.board_preprocess_ms)} ms · `
+                            ? `预处理 ${Math.round(item.board_preprocess_ms)} ms / `
                             : ""}
                           推理 {(item.board_infer_ms / 1000).toFixed(2)} s
                           {item.board_load_ms
-                            ? ` · 加载 ${Math.round(item.board_load_ms)} ms`
+                            ? ` / 加载 ${Math.round(item.board_load_ms)} ms`
                             : ""}
                         </div>
                       )}
@@ -387,9 +384,9 @@ export function ResultsPanel({
             return (
               <article
                 key={`${activeResult.id}-${item.backend}`}
-                className="rounded-lg border border-[var(--line)] bg-white p-3.5"
+                className="rounded-[8px] border-[0.5px] border-[var(--line)] bg-white p-3.5"
               >
-                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+                <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--muted)]">
                   <span className="font-medium text-[var(--ink)]">{title}</span>
                   <span className="tabular-nums">
                     {item.elapsed_seconds.toFixed(2)} s
@@ -397,7 +394,7 @@ export function ResultsPanel({
                 </div>
 
                 <div
-                  className={`mt-2.5 mb-1.5 text-2xl font-semibold tracking-tight ${
+                  className={`mt-2 mb-1.5 text-[20px] font-semibold tracking-tight ${
                     isNodal ? "text-[var(--amber)]" : "text-[var(--green)]"
                   }`}
                 >
@@ -405,23 +402,23 @@ export function ResultsPanel({
                 </div>
 
                 <div
-                  className={`mb-2.5 inline-flex items-center gap-1 text-[11px] font-medium ${
+                  className={`mb-2.5 inline-flex items-center gap-1.5 text-[12px] font-medium ${
                     matched ? "text-[var(--green)]" : "text-[var(--danger)]"
                   }`}
                 >
                   {matched ? (
-                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                   ) : (
-                    <XCircle className="h-3.5 w-3.5" />
+                    <XCircle className="h-3.5 w-3.5 shrink-0" />
                   )}
-                  <span>{matched ? "与人工标注一致" : "与人工标注不一致"}</span>
+                  <span>{matched ? "与参考标注一致" : "与参考标注不一致"}</span>
                 </div>
 
                 {(["NORMAL", "NODAL"] as const).map((cls) => {
                   const score = item.scores[cls];
                   return (
                     <div key={cls} className="mt-2">
-                      <div className="flex items-center justify-between text-[11px]">
+                      <div className="flex items-center justify-between text-[12px]">
                         <span className="font-medium text-[var(--ink)]">
                           {cls}
                         </span>
@@ -431,7 +428,7 @@ export function ResultsPanel({
                       </div>
                       <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[#eef2ed]">
                         <div
-                          className={`h-full rounded-full transition-all duration-300 ${
+                          className={`h-full rounded-full ${
                             cls === "NODAL" ? "bg-[#b49b74]" : "bg-[#67907c]"
                           }`}
                           style={{
@@ -443,22 +440,23 @@ export function ResultsPanel({
                   );
                 })}
 
-                <div className="mt-3 border-t border-[var(--line)] pt-2 text-[10px] leading-relaxed text-[var(--muted)]">
-                  <div>{item.execution}</div>
+                <div className="mt-3 border-t-[0.5px] border-[var(--line)] pt-2 text-[12px] text-[var(--muted)]">
+                  <div>{sanitizeUiText(item.execution)}</div>
                   {item.simulator_seconds !== undefined && (
-                    <div>模拟计算 {item.simulator_seconds.toFixed(2)} s</div>
+                    <div className="mt-0.5 tabular-nums">
+                      模拟计算 {item.simulator_seconds.toFixed(2)} s
+                    </div>
                   )}
                   {item.board_infer_ms !== undefined &&
                     item.board_infer_ms !== null && (
-                      <div>
-                        板端预处理{" "}
+                      <div className="mt-0.5 tabular-nums">
                         {item.board_preprocess_ms !== undefined &&
                         item.board_preprocess_ms !== null
-                          ? `${Math.round(item.board_preprocess_ms)} ms · `
+                          ? `预处理 ${Math.round(item.board_preprocess_ms)} ms / `
                           : ""}
                         推理 {(item.board_infer_ms / 1000).toFixed(2)} s
                         {item.board_load_ms
-                          ? ` · 加载 ${Math.round(item.board_load_ms)} ms`
+                          ? ` / 加载 ${Math.round(item.board_load_ms)} ms`
                           : ""}
                       </div>
                     )}
@@ -468,46 +466,43 @@ export function ResultsPanel({
           })}
         </div>
       ) : (
-        <div className="rounded-lg border border-dashed border-[var(--line)] px-3 py-9 text-center text-xs text-[var(--muted)]">
-          尚未运行
+        <div className="rounded-[8px] border-[0.5px] border-dashed border-[var(--line)] px-3 py-9 text-center text-[12px] text-[var(--muted)]">
+          未运行
         </div>
       )}
 
       {/* Backend Score Difference */}
       {!isMultimodal &&
         activeResult?.absolute_nodal_score_difference !== undefined && (
-        <div className="mt-3 rounded-md bg-[#edf4ef] px-3 py-2 text-[11px] font-medium text-[var(--green)]">
-          双后端 NODAL 分数差：
-          {(activeResult.absolute_nodal_score_difference * 100).toFixed(4)}{" "}
-          个百分点
-        </div>
-      )}
+          <div className="mt-3 rounded-[6px] bg-[#edf4ef] px-3 py-2 text-[12px] font-medium tabular-nums text-[var(--green)]">
+            双后端 NODAL 概率差：
+            {(activeResult.absolute_nodal_score_difference * 100).toFixed(4)} 个百分点
+          </div>
+        )}
 
       {/* Conversion & Execution Info */}
-      <details className="group mt-4 border-t border-[var(--line)] pt-3 text-[11px] text-[var(--muted)]">
+      <details className="group mt-4 border-t-[0.5px] border-[var(--line)] pt-3 text-[12px] text-[var(--muted)]">
         <summary className="flex cursor-pointer list-none items-center justify-between font-medium text-[var(--ink)]">
-          <span>转换核对与执行信息</span>
-          <ChevronDown className="h-3.5 w-3.5 text-[var(--muted)] transition-transform group-open:rotate-180" />
+          <span>模型部署信息</span>
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted)] group-open:rotate-180" />
         </summary>
 
-        <div className="mt-2.5 space-y-2 leading-relaxed">
+        <div className="mt-2.5 space-y-1.5 leading-relaxed">
           {conversionReport ? (
             <>
               <p className="text-[var(--ink)]">
                 {conversionReport.quant_type === "float32"
-                  ? "浮点 · RISC-V CPU / StackVM 路径"
-                  : `量化 · KPU + CPU/VM · 激活 ${conversionReport.quant_type} / 权重 ${conversionReport.w_quant_type ?? "—"}`}
+                  ? "FP32 / RISC-V CPU + StackVM"
+                  : `量化部署（激活 ${conversionReport.quant_type}，权重 ${conversionReport.w_quant_type ?? "—"}）`}
               </p>
-              <p>
+              <p className="tabular-nums">
                 {conversionReport.validation_samples !== undefined ? (
                   <>
-                    {conversionReport.validation_samples} 个开发验证时点 ·
-                    分类一致率{" "}
+                    验证样本 {conversionReport.validation_samples} 个，一致率{" "}
                     {conversionReport.class_agreement !== undefined
                       ? formatPct(conversionReport.class_agreement)
                       : "—"}
-                    <br />
-                    最大分数差{" "}
+                    ，最大差值{" "}
                     {conversionReport.max_abs_score_error !== undefined
                       ? `${(conversionReport.max_abs_score_error * 100).toFixed(4)} 个百分点`
                       : "—"}
@@ -519,40 +514,38 @@ export function ResultsPanel({
                   ? `${(kmodelBytes / 1048576).toFixed(2)} MiB`
                   : "—"}
               </p>
-              {modelSpec?.notes && <p>{modelSpec.notes}</p>}
+              {modelSpec?.notes && <p>{sanitizeUiText(modelSpec.notes)}</p>}
               {conversionReport.quality_gate &&
                 !conversionReport.quality_gate.passed && (
-                  <p className="flex items-center gap-1.5 rounded bg-[var(--amber-soft)] px-2 py-1 text-[var(--amber)]">
+                  <p className="flex items-center gap-1.5 rounded-[4px] bg-[var(--amber-soft)] px-2 py-1 text-[var(--amber)]">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                    <span>量化精度未达预设门槛。</span>
+                    <span>量化精度未达预设阈值</span>
                   </p>
                 )}
             </>
           ) : modelSpec ? (
             <>
               <p className="text-[var(--ink)]">
-                {modelSpec.title}（
-                {modelSpec.input_contract === "single"
-                  ? "单帧输入契约"
-                  : "4 帧因果输入契约"}
+                {sanitizeUiText(modelSpec.title)}（
+                {modelSpec.input_contract === "single" ? "单帧输入" : "4 帧窗口"}
                 ）
               </p>
-              <p>
+              <p className="tabular-nums">
                 来源：
                 {modelSpec.source === "k230_board"
-                  ? "CanMV K230 开发板实时上报"
+                  ? "K230 板端上报"
                   : modelSpec.source === "registry"
-                    ? "本地动态注册目录"
-                    : "保留基准模型"}
+                    ? "本地注册目录"
+                    : "基准模型"}
                 {kmodelBytes !== undefined
-                  ? ` · 体积 ${(kmodelBytes / 1048576).toFixed(2)} MiB`
+                  ? `，体积 ${(kmodelBytes / 1048576).toFixed(2)} MiB`
                   : ""}
-                {modelSpec.quant_type ? ` · 精度 ${modelSpec.quant_type}` : ""}
+                {modelSpec.quant_type ? `，精度 ${modelSpec.quant_type}` : ""}
               </p>
-              {modelSpec.notes && <p>{modelSpec.notes}</p>}
+              {modelSpec.notes && <p>{sanitizeUiText(modelSpec.notes)}</p>}
             </>
           ) : (
-            <p>转换报告待核对</p>
+            <p>暂无转换报告</p>
           )}
         </div>
       </details>

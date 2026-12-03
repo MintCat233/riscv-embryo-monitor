@@ -223,7 +223,7 @@ export function EmbryoWorkspace() {
       }
 
       if (matching.length === 0) {
-        setStatusMessage("该个体没有符合此模型要求的图像。");
+        setStatusMessage("当前个体无匹配该模型的可用样本。");
         setStatusError(true);
       } else {
         setStatusMessage("");
@@ -396,7 +396,7 @@ export function EmbryoWorkspace() {
         false,
         Boolean(boardInfo?.online)
       );
-      setStatusMessage(`已刷新模型列表（共 ${reloaded.models.length} 个模型）。`);
+      setStatusMessage(`已刷新模型列表（${reloaded.models.length} 个）。`);
       setStatusError(false);
     } catch (err) {
       if (mountedRef.current) {
@@ -438,8 +438,8 @@ export function EmbryoWorkspace() {
     setActiveResult(null);
     setStatusMessage(
       backend === "k230_board" || backend === "compare_board"
-        ? "已下发至 CanMV K230 开发板，请查看下方实时日志…"
-        : "正在推理，请稍候。"
+        ? "已下发至 CanMV K230 开发板"
+        : "正在推理…"
     );
     setStatusError(false);
 
@@ -462,7 +462,7 @@ export function EmbryoWorkspace() {
           setActiveResult(jobState.result);
           setResultState("complete");
           setStatusMessage(
-            `已保存 · 共 ${jobState.result.elapsed_seconds.toFixed(2)} 秒`
+            `已保存，耗时 ${jobState.result.elapsed_seconds.toFixed(2)} 秒`
           );
           setStatusError(false);
           await refreshHistoryList();
@@ -515,7 +515,7 @@ export function EmbryoWorkspace() {
     }
     setActiveResult(row);
     setResultState("history");
-    setStatusMessage(`载入 ${formatLocalTime(row.created)} 的记录。`);
+    setStatusMessage(`已载入 ${formatLocalTime(row.created)} 记录`);
     setStatusError(false);
   };
 
@@ -575,19 +575,19 @@ export function EmbryoWorkspace() {
   return (
     <main className="mx-auto max-w-[1660px] px-4 py-6 sm:px-[3%] sm:py-8">
       {/* Compact Header */}
-      <header className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-5 py-3.5 shadow-[0_1px_2px_rgba(32,48,45,0.04)]">
+      <header className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-[12px] border-[0.5px] border-[var(--line)] bg-[var(--surface)] px-5 py-3.5 shadow-[0_1px_2px_rgba(32,48,45,0.04)]">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--green-soft)] text-[var(--green)]">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] bg-[var(--green-soft)] text-[var(--green)]">
             <Microscope className="h-4 w-4" />
           </div>
-          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--ink)]">
+          <h1 className="text-[14px] font-semibold tracking-tight text-[var(--ink)]">
             青鳉胚胎时序质量评估工作台
           </h1>
         </div>
       </header>
 
       {/* Main 3-Column Workspace */}
-      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[245px_minmax(340px,1fr)] xl:grid-cols-[255px_minmax(380px,1fr)_350px]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[260px_minmax(340px,1fr)] xl:grid-cols-[268px_minmax(380px,1fr)_360px]">
         <ControlSidebar
           tracks={tracks}
           selectedTrack={selectedTrack}

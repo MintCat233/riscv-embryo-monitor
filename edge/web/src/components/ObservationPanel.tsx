@@ -74,56 +74,56 @@ export function ObservationPanel({
   };
 
   return (
-    <section className="min-w-0 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 shadow-[0_1px_2px_rgba(32,48,45,0.04)]">
+    <section className="min-w-0 rounded-[12px] border-[0.5px] border-[var(--line)] bg-[var(--surface)] p-5 shadow-[0_1px_2px_rgba(32,48,45,0.04)]">
       {/* Header */}
-      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="text-[15px] font-semibold text-[var(--ink)]">判定帧</h2>
-          <p className="mt-0.5 text-xs text-[var(--muted)]">
+          <h2 className="text-[14px] font-semibold text-[var(--ink)]">判定帧</h2>
+          <p className="mt-0.5 text-[12px] text-[var(--muted)]">
             {selectedSample && targetFrame
-              ? `第 ${targetFrame.frame_index} 帧 · ${formatTrackSlash(selectedSample.track_id)}`
+              ? `第 ${targetFrame.frame_index} 帧（${formatTrackSlash(selectedSample.track_id)}）`
               : "请选择胚胎个体与观察时点"}
           </p>
         </div>
-        <span className="inline-flex items-center gap-1.5 rounded bg-[#f1f3f0] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] whitespace-nowrap">
-          <Clock className="h-3.5 w-3.5 text-[var(--green)]" />
+        <span className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#f1f3f0] px-2.5 py-1 text-[12px] font-medium tabular-nums text-[var(--ink)] whitespace-nowrap">
+          <Clock className="h-3.5 w-3.5 shrink-0 text-[var(--green)]" />
           {selectedSample
-            ? `采集后 ${formatHours(selectedSample.relative_time_s)}`
+            ? `培养 ${formatHours(selectedSample.relative_time_s)}`
             : "—"}
         </span>
       </div>
 
       {/* Main Microscope Stage */}
-      <div className="relative flex h-[320px] sm:h-[350px] items-center justify-center overflow-hidden rounded-lg bg-[var(--stage-bg)] ring-1 ring-inset ring-black/15">
+      <div className="relative flex h-[320px] sm:h-[350px] items-center justify-center overflow-hidden rounded-[8px] border-[0.5px] border-black/15 bg-[var(--stage-bg)]">
         {selectedSample && lastIndex >= 0 ? (
           <>
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src={getFrameImageUrl(selectedSample.id, lastIndex)}
-              alt="当前判定帧的胚胎裁剪图"
+              alt="当前判定帧胚胎显微图像"
               className="h-full w-full object-contain"
             />
-            <div className="pointer-events-none absolute bottom-2.5 left-2.5 rounded bg-black/55 px-2.5 py-1 text-[11px] text-white/90 backdrop-blur-xs">
+            <div className="pointer-events-none absolute bottom-2.5 left-2.5 rounded-[4px] bg-black/55 px-2.5 py-1 text-[12px] text-white/90 backdrop-blur-xs">
               {isSingle
-                ? `单帧输入 · 第 ${targetFrame?.frame_index} 帧`
-                : `4 帧因果窗口 · 末帧 #${targetFrame?.frame_index}`}
+                ? `单帧输入 #${targetFrame?.frame_index}`
+                : `4 帧因果窗口 末帧 #${targetFrame?.frame_index}`}
             </div>
           </>
         ) : (
-          <div className="px-4 text-center text-xs text-white/60">
-            暂无可展示图像
+          <div className="px-4 text-center text-[12px] text-white/60">
+            暂无图像
           </div>
         )}
       </div>
 
       {/* Causal 4-Frame Input Strip for gru_dt contract */}
       {!isSingle && selectedSample && selectedSample.frames.length > 1 && (
-        <div className="mt-4 rounded-lg border border-[var(--line)] bg-[var(--surface-subtle)] p-3">
-          <div className="mb-2 flex items-center justify-between gap-2 text-[11px]">
+        <div className="mt-4 rounded-[8px] border-[0.5px] border-[var(--line)] bg-[var(--surface-subtle)] p-3">
+          <div className="mb-2 flex items-center justify-between gap-2 text-[12px]">
             <span className="font-medium text-[var(--ink)]">
-              当前送入时序模型的 4 帧因果序列
+              4 帧因果输入窗口
             </span>
-            <span className="text-[var(--muted)]">
+            <span className="tabular-nums text-[var(--muted)]">
               {formatHours(selectedSample.frames[0].relative_time_s)} —{" "}
               {formatHours(selectedSample.relative_time_s)}
             </span>
@@ -136,7 +136,7 @@ export function ObservationPanel({
               return (
                 <div
                   key={getFrameKey(frame)}
-                  className={`rounded-md border p-1.5 text-center text-[10px] ${
+                  className={`rounded-[8px] border-[0.5px] p-1 text-center text-[12px] ${
                     isLast
                       ? "border-[var(--green)] bg-[var(--green-soft)] text-[var(--green)]"
                       : "border-[var(--line)] bg-white text-[var(--muted)]"
@@ -146,13 +146,13 @@ export function ObservationPanel({
                   <img
                     src={getFrameImageUrl(selectedSample.id, idx)}
                     alt={`输入第 ${idx + 1} 帧（#${frame.frame_index}）`}
-                    className="mb-1 aspect-[5/4] w-full rounded object-cover bg-[var(--stage-bg)]"
+                    className="mb-1 aspect-[5/4] w-full rounded-[4px] bg-[var(--stage-bg)] object-cover"
                   />
-                  <div className="font-medium text-[var(--ink)]">
+                  <div className="font-medium tabular-nums text-[var(--ink)]">
                     #{frame.frame_index}
                   </div>
-                  <div>
-                    {isLast ? "判定帧 (0m)" : `-${formatDeltaMinutes(deltaToTarget)}`}
+                  <div className="tabular-nums">
+                    {isLast ? "判定帧" : `-${formatDeltaMinutes(deltaToTarget)}`}
                   </div>
                 </div>
               );
@@ -163,42 +163,39 @@ export function ObservationPanel({
 
       {/* Filmstrip Timeline */}
       <div className="mt-5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          <Film className="h-4 w-4 text-[var(--green)]" />
+        <div className="flex items-center gap-2">
+          <Film className="h-4 w-4 shrink-0 text-[var(--green)]" />
           <h3 className="text-[14px] font-semibold text-[var(--ink)]">
-            本次可用历史
+            时序帧轴
           </h3>
+          <span className="text-[12px] text-[var(--muted)]">
+            {isSingle ? "点击切换判定帧" : "点击选择起始帧"}
+          </span>
         </div>
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            aria-label="向左滚动历史图片"
+            aria-label="向左滚动时序帧"
             onClick={() => scrollFilmstrip(-330)}
-            className="inline-flex h-7 w-8 items-center justify-center rounded border border-[var(--line)] bg-white text-[var(--ink)] transition-colors hover:bg-[var(--surface-subtle)]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] border-[0.5px] border-[var(--line)] bg-white text-[var(--ink)] transition-colors duration-[250ms] ease-out hover:bg-[var(--surface-subtle)]"
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
           <button
             type="button"
-            aria-label="向右滚动历史图片"
+            aria-label="向右滚动时序帧"
             onClick={() => scrollFilmstrip(330)}
-            className="inline-flex h-7 w-8 items-center justify-center rounded border border-[var(--line)] bg-white text-[var(--ink)] transition-colors hover:bg-[var(--surface-subtle)]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] border-[0.5px] border-[var(--line)] bg-white text-[var(--ink)] transition-colors duration-[250ms] ease-out hover:bg-[var(--surface-subtle)]"
           >
             <ChevronRight className="h-4 w-4" />
           </button>
         </div>
       </div>
 
-      <p className="mt-1.5 text-[11px] text-[var(--muted)]">
-        {isSingle
-          ? "左右滑动，点击要判断的图片。"
-          : "左右滑动，点击起始帧；自动按原采样规则选取四帧，判断两小时后的末帧。"}
-      </p>
-
       <div
         ref={filmstripRef}
         aria-label="观察帧时间轴"
-        className="filmstrip-scroll mt-2 flex gap-2 overflow-x-auto pb-2.5 pt-1 snap-x snap-proximity"
+        className="filmstrip-scroll mt-2.5 flex gap-2 overflow-x-auto pb-2.5 pt-0.5 snap-x snap-proximity"
       >
         {timelineFrames.map((frame) => {
           const choice = choiceByKey.get(frame.key);
@@ -207,12 +204,12 @@ export function ObservationPanel({
           const isTarget = !isSingle && frame.key === endKey;
           const roleText = isStart
             ? isSingle
-              ? "已选择"
-              : "起始帧"
+              ? "已选"
+              : "起始"
             : isTarget
-              ? "判定帧"
+              ? "判定"
               : !isSingle && isInput
-                ? "输入帧"
+                ? "窗口"
                 : "\u00A0";
 
           return (
@@ -221,45 +218,45 @@ export function ObservationPanel({
               type="button"
               disabled={running || !choice}
               aria-pressed={isStart}
-              aria-label={`${isSingle ? "选择观察帧" : "选择起始帧"} ${frame.frame_index}，采集后 ${formatHours(frame.relative_time_s)}${choice ? "" : "，后续帧不足"}`}
+              aria-label={`${isSingle ? "选择观察帧" : "选择起始帧"} ${frame.frame_index}，培养 ${formatHours(frame.relative_time_s)}${choice ? "" : "，后续帧不足"}`}
               onClick={() => {
                 if (!running && choice) {
                   onSelectSample(choice.id);
                 }
               }}
-              className={`w-[98px] shrink-0 snap-start rounded-md border-2 p-1 text-center text-[10px] transition-colors ${
+              className={`w-[100px] shrink-0 snap-start rounded-[8px] border-[0.5px] p-1 text-center text-[12px] transition-colors duration-[250ms] ease-out ${
                 isStart
                   ? "border-[var(--green)] bg-[var(--green-soft)] text-[var(--green)]"
                   : isInput
                     ? "border-[#9bbba9] bg-[#f4f7f5] text-[var(--ink)]"
-                    : "border-transparent bg-[#f6f7f4] text-[var(--muted)] hover:border-[var(--line-strong)]"
-              } ${isTarget ? "shadow-[inset_0_-3px_0_var(--green)]" : ""} ${
+                    : "border-[var(--line)] bg-[#f6f7f4] text-[var(--muted)] hover:border-[var(--line-strong)]"
+              } ${isTarget ? "shadow-[inset_0_-2px_0_var(--green)]" : ""} ${
                 choice ? "cursor-pointer" : "cursor-default opacity-40"
               }`}
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src={frame.url}
-                alt={`第${frame.frame_index}帧`}
+                alt={`第 ${frame.frame_index} 帧`}
                 loading="lazy"
-                className="mb-1 block h-[70px] w-full rounded-[3px] object-cover bg-[var(--stage-bg)]"
+                className="mb-1 block h-[70px] w-full rounded-[4px] bg-[var(--stage-bg)] object-cover"
               />
-              <span className="block font-medium">
+              <span className="block font-medium tabular-nums">
                 {formatHours(frame.relative_time_s)}
               </span>
-              <span className="block h-4 leading-4">{roleText}</span>
+              <span className="block text-[12px] leading-tight">{roleText}</span>
             </button>
           );
         })}
       </div>
 
-      <p className="mt-1 text-[11px] text-[var(--muted)]">
-        {selectedSample && targetFrame
-          ? isSingle
-            ? `当前输入：第 ${targetFrame.frame_index} 帧`
-            : `输入帧：${selectedSample.frames.map((f) => f.frame_index).join(" → ")} · ${formatHours(selectedSample.frames[0].relative_time_s)}—${formatHours(selectedSample.relative_time_s)}`
-          : "\u00A0"}
-      </p>
+      {selectedSample && targetFrame ? (
+        <p className="mt-1 text-[12px] tabular-nums text-[var(--muted)]">
+          {isSingle
+            ? `输入帧：#${targetFrame.frame_index}`
+            : `窗口帧号：${selectedSample.frames.map((f) => `#${f.frame_index}`).join(" → ")}（${formatHours(selectedSample.frames[0].relative_time_s)} 至 ${formatHours(selectedSample.relative_time_s)}）`}
+        </p>
+      ) : null}
     </section>
   );
 }
