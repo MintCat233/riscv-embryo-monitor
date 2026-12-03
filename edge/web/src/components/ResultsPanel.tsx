@@ -96,28 +96,63 @@ export function ResultsPanel({
         </span>
       </div>
 
-      {/* Reference Annotation */}
-      {referenceLabel && (
-        <div className="mb-3.5 rounded-lg border border-[var(--line)] bg-[#f4f6f2] p-3">
-          <span className="block text-[11px] text-[var(--muted)]">
-            {isMultimodal ? "样本表型标注（仅供表型模型参照）" : "人工标注参照"}
-            {targetFrame ? ` · 判定帧 ${targetFrame.frame_index}` : ""}
-          </span>
-          <strong
-            className={`my-0.5 block text-lg font-semibold ${
-              referenceLabel === "NODAL"
-                ? "text-[var(--amber)]"
-                : "text-[var(--ink)]"
-            }`}
-          >
-            {referenceLabel}
-          </strong>
-          <small className="block text-[10px] text-[var(--muted)]">
-            {isMultimodal
-              ? "多模态模型输出发育进度与节律偏差，不直接判定 NORMAL / NODAL"
-              : "官方 matvey_relabel_json，含人工与时间规则重标注"}
-          </small>
-        </div>
+      {/* Reference Annotation / Multimodal Physical Context */}
+      {isMultimodal ? (
+        selectedSample && (
+          <div className="mb-3.5 rounded-lg border border-[var(--line)] bg-[#f4f6f2] p-3">
+            <span className="block text-[11px] text-[var(--muted)]">
+              多模态物理参照
+              {targetFrame ? ` · 判定帧 LO${targetFrame.frame_index}` : ""}
+            </span>
+            <div className="mt-1.5 grid grid-cols-2 gap-2 text-xs">
+              <div>
+                <span className="block text-[10px] text-[var(--muted)]">
+                  实测水温 / 培养时长
+                </span>
+                <strong className="font-mono text-sm font-semibold text-[var(--ink)]">
+                  {(selectedSample.temp_c ?? 28.0).toFixed(1)}°C ·{" "}
+                  {(selectedSample.relative_time_s / 3600).toFixed(1)} h
+                </strong>
+              </div>
+              <div>
+                <span className="block text-[10px] text-[var(--muted)]">
+                  理论发育参考 (s_env)
+                </span>
+                <strong className="font-mono text-sm font-semibold text-[var(--green)]">
+                  {selectedSample.expected_stage_h !== undefined
+                    ? `${selectedSample.expected_stage_h.toFixed(1)} h`
+                    : "运行后计算"}
+                </strong>
+              </div>
+            </div>
+            <small className="mt-1.5 block text-[10px] text-[var(--muted)]">
+              {selectedSample.is_synthetic_arrest
+                ? "反事实停滞演示样本：中后期图像冻结而时钟继续推进，预期 s_vis 明显落后于 s_env"
+                : "点击左侧“开始推理”查看视觉发育进度 s_vis、水温预期 s_env 及偏差 Δs"}
+            </small>
+          </div>
+        )
+      ) : (
+        referenceLabel && (
+          <div className="mb-3.5 rounded-lg border border-[var(--line)] bg-[#f4f6f2] p-3">
+            <span className="block text-[11px] text-[var(--muted)]">
+              人工标注参照
+              {targetFrame ? ` · 判定帧 ${targetFrame.frame_index}` : ""}
+            </span>
+            <strong
+              className={`my-0.5 block text-lg font-semibold ${
+                referenceLabel === "NODAL"
+                  ? "text-[var(--amber)]"
+                  : "text-[var(--ink)]"
+              }`}
+            >
+              {referenceLabel}
+            </strong>
+            <small className="block text-[10px] text-[var(--muted)]">
+              官方 matvey_relabel_json，含人工与时间规则重标注
+            </small>
+          </div>
+        )
       )}
 
       {/* Result Cards */}

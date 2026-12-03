@@ -216,10 +216,24 @@ class Workspace:
                     or catalog.get("purpose") != "official_test_demo_only"
                     or not catalog.get("not_for_calibration")):
                 raise ValueError("Official test inference catalog identity or purpose mismatch")
-        self.samples = {s["id"]: s for s in catalog["samples"]
-                        if s["split"] == ("test" if self.external_catalog else "validation")}
+        self.samples = {}
+        for s in catalog["samples"]:
+            if s["split"] == ("test" if self.external_catalog else "validation"):
+                s.setdefault("dataset_kind", "phenotype")
+                self.samples[s["id"]] = s
         if not self.samples:
             raise ValueError("No development validation examples")
+        self.multimodal_data_root: Path | None = None
+        self.multimodal_early_frames: dict[str, list[str]] = {}
+        mm_cat_path = Path(__file__).resolve().parent / "multimodal_demo_samples" / "catalog.json"
+        if mm_cat_path.exists():
+            mm_cat = json.loads(mm_cat_path.read_text(encoding="utf-8"))
+            self.multimodal_data_root = mm_cat_path.parent
+            self.multimodal_early_frames = mm_cat.get("early_frames", {})
+            for s in mm_cat.get("samples", []):
+                s.setdefault("dataset_kind", "multimodal")
+                if s["id"] not in self.samples:
+                    self.samples[s["id"]] = s
         self.root = Path(config["models"]).resolve()
         self.registry_root = Path(config.get("models_registry", self.root / "registry")).resolve()
         self.output = Path(config["history"]).resolve()
@@ -258,9 +272,10 @@ class Workspace:
                 raise ValueError("Invalid causal sequence")
             if times[0] < 0 or times[-1] != sample["relative_time_s"]:
                 raise ValueError("Wrong current time")
+            sroot = self.sample_root_for(sample)
             for row in frames:
-                path = (self.data_root / row["path"]).resolve()
-                if not path.is_relative_to(self.data_root) or sha256_file(path) != row["sha256"]:
+                path = (sroot / row["path"]).resolve()
+                if not path.is_relative_to(sroot) or sha256_file(path) != row["sha256"]:
                     raise ValueError("Crop identity mismatch")
         with self.db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS predictions (id TEXT PRIMARY KEY, created TEXT, payload TEXT, note TEXT DEFAULT '')")
@@ -550,6 +565,30 @@ class Workspace:
                     if r is not None:
                         new_reports[mid] = r
 
+                if bool(self.config.get("dual_track")) and self.dual_track.is_available() and "multimodal_mobilenet_v2_distilled" not in new_specs:
+                    mid = "multimodal_mobilenet_v2_distilled"
+                    base_m = new_manifests.get("gru_dt", {})
+                    new_manifests[mid] = {
+                        "model": mid,
+                        "input_contract": "gru_dt",
+                        "checkpoint_sha256": sha256_file(self.dual_track.paths["b_backbone"]),
+                        "time_definition": base_m.get("time_definition"),
+                        "metadata": base_m.get("metadata"),
+                        "preprocess": "per_crop_zscore_pre_ln",
+                    }
+                    new_specs[mid] = {
+                        "id": mid,
+                        "title": "多模态 · 10温度发育时钟 (MobileNetV2 蒸馏)",
+                        "source": "registry",
+                        "input_contract": "gru_dt",
+                        "checkpoint_path": str(self.dual_track.paths["b_backbone"]),
+                        "checkpoint_sha256": new_manifests[mid]["checkpoint_sha256"],
+                        "quant_type": "float32",
+                        "supported_backends": ["pytorch"],
+                        "on_board": False,
+                        "notes": "10温度留一验证多模态模型（视觉等效发育期 s_vis × Sharpe-Schoolfield 水温预期 s_env）",
+                    }
+
                 self._merge_board_models_locked(new_manifests, new_specs)
             except Exception:
                 self.manifests = prev_manifests
@@ -654,6 +693,7 @@ class Workspace:
             "model_id": name,
             "input_contract": contract,
             "current_time_days": float(args[1][0, 0].item()),
+            "temp_c": float(sample.get("temp_c", 28.0)),
             "metadata": args[2][0].tolist() if contract == "gru_dt" else None,
             "frame_urls": frame_urls,
         }
@@ -754,16 +794,22 @@ class Workspace:
         out = session.run(None, feed)[0]
         return out[0].tolist()
 
+    def sample_root_for(self, sample: dict) -> Path:
+        if sample.get("dataset_kind") == "multimodal" and self.multimodal_data_root is not None:
+            return self.multimodal_data_root
+        return self.data_root
+
     def run(self, job_id, request):
         with self.job_lock:
             self.jobs[job_id] = {"state": "running", "id": job_id}
         try:
             sample = self.samples[request.sample_id]
+            sample_root = self.sample_root_for(sample)
             name = request.model
             spec = self.model_specs[name]
             contract = spec["input_contract"]
             started = time.perf_counter()
-            args = load_inputs(sample, self.data_root, contract)
+            args = load_inputs(sample, sample_root, contract)
             if request.backend == "compare":
                 ref_backend = "pytorch" if spec.get("checkpoint_path") else "onnx"
                 backends = [ref_backend, "simulator"]
@@ -777,8 +823,20 @@ class Workspace:
                 start = time.perf_counter()
                 details = {}
                 if backend == "pytorch":
-                    logits = self.reference(name, args, sample)
-                    details["execution"] = "Mac CPU · PyTorch"
+                    if "multimodal" in name.lower() and self.dual_track.is_available():
+                        with self.dual_track_lock:
+                            mm_out = self.dual_track.analyze_multimodal_sample(
+                                sample,
+                                sample_root,
+                                temp_c=sample.get("temp_c"),
+                                early_frames=self.multimodal_early_frames.get(sample["track_id"]),
+                            )
+                        logits = mm_out["logits"]
+                        details["multimodal"] = mm_out["multimodal"]
+                        details["execution"] = "本机 CPU · PyTorch 多模态解耦推理"
+                    else:
+                        logits = self.reference(name, args, sample)
+                        details["execution"] = "Mac CPU · PyTorch"
                 elif backend == "onnx":
                     logits = self.run_onnx(name, args)
                     details["execution"] = "Mac CPU · ONNX Runtime"
@@ -957,7 +1015,12 @@ def create_app(config):
             raise HTTPException(503, "双轨多模态本地权重未就绪")
         try:
             with workspace.dual_track_lock:
-                return workspace.dual_track.analyze_sample(sample, workspace.data_root, temp_c=data.temp_c)
+                return workspace.dual_track.analyze_sample(
+                    sample,
+                    workspace.sample_root_for(sample),
+                    temp_c=data.temp_c,
+                    early_frames=workspace.multimodal_early_frames.get(sample["track_id"]),
+                )
         except Exception as exc:
             raise HTTPException(500, f"双轨分析失败: {exc}")
 
@@ -966,7 +1029,7 @@ def create_app(config):
         sample = workspace.samples.get(sample_id)
         if sample is None or not 0 <= index < len(sample["frames"]):
             raise HTTPException(404, "Image not found")
-        return FileResponse(workspace.data_root / sample["frames"][index]["path"])
+        return FileResponse(workspace.sample_root_for(sample) / sample["frames"][index]["path"])
 
     @app.post("/api/predict", status_code=202)
     def predict(data: PredictRequest, request: Request):

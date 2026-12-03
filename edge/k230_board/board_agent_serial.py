@@ -77,6 +77,7 @@ def main():
                         "frame_paths": paths,
                         "frame_keys": cmd.get("frame_keys"),
                         "current_time_days": cmd["current_time_days"],
+                        "temp_c": cmd.get("temp_c", 28.0),
                         "metadata": cmd.get("metadata"),
                         "track_id": cmd.get("track_id"),
                     },

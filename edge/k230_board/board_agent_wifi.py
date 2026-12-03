@@ -251,6 +251,7 @@ def main():
                         "frame_paths": local_pngs,
                         "frame_keys": task.get("frame_urls"),
                         "current_time_days": task["current_time_days"],
+                        "temp_c": task.get("temp_c", 28.0),
                         "metadata": task.get("metadata"),
                         "track_id": task.get("track_id"),
                     },

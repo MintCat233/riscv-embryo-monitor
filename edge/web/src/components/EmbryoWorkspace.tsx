@@ -32,6 +32,7 @@ import type {
   ModelSpec,
   PredictionRecord,
   ResultViewState,
+  SampleItem,
   TimelineFrame,
 } from "@/types/edge";
 import { BoardConsolePanel } from "./BoardConsolePanel";
@@ -40,6 +41,17 @@ import { DualTrackPanel } from "./DualTrackPanel";
 import { HistoryPanel } from "./HistoryPanel";
 import { ObservationPanel } from "./ObservationPanel";
 import { ResultsPanel } from "./ResultsPanel";
+
+function getDatasetSamplesForModel(
+  samples: SampleItem[],
+  modelKey: ModelKey
+): SampleItem[] {
+  const isMultimodal = modelKey.toLowerCase().includes("multimodal");
+  const filtered = samples.filter((s) =>
+    isMultimodal ? s.dataset_kind === "multimodal" : s.dataset_kind !== "multimodal"
+  );
+  return filtered.length > 0 ? filtered : samples;
+}
 
 function pickPreferredBackend(
   spec: ModelSpec | undefined,
@@ -120,8 +132,9 @@ export function EmbryoWorkspace() {
 
   const tracks = useMemo(() => {
     if (!config) return [];
-    return Array.from(new Set(config.samples.map((s) => s.track_id)));
-  }, [config]);
+    const pool = getDatasetSamplesForModel(config.samples, model);
+    return Array.from(new Set(pool.map((s) => s.track_id)));
+  }, [config, model]);
 
   const availableSamples = useMemo(() => {
     if (!config || !selectedTrack) return [];
@@ -174,12 +187,19 @@ export function EmbryoWorkspace() {
       boardOnlineOverride?: boolean
     ) => {
       const specs = nextConfig.model_specs ?? {};
-      const matching = nextConfig.samples
-        .filter((s) => s.track_id === nextTrack && supportsModel(s, nextModel, specs))
+      const pool = getDatasetSamplesForModel(nextConfig.samples, nextModel);
+      const validTracks = Array.from(new Set(pool.map((s) => s.track_id)));
+      const resolvedTrack = validTracks.includes(nextTrack)
+        ? nextTrack
+        : (validTracks[0] ?? nextTrack);
+      const matching = pool
+        .filter((s) => s.track_id === resolvedTrack && supportsModel(s, nextModel, specs))
         .sort((a, b) => a.relative_time_s - b.relative_time_s);
-      const firstId = matching[0]?.id ?? null;
+      const isMm = nextModel.toLowerCase().includes("multimodal");
+      const picked = isMm ? matching[matching.length - 1] : matching[0];
+      const firstId = picked?.id ?? null;
 
-      setSelectedTrack(nextTrack);
+      setSelectedTrack(resolvedTrack);
       setModel(nextModel);
       setSelectedSampleId(firstId);
       setActiveResult(null);

@@ -20,12 +20,17 @@ export interface FrameInfo {
 export interface SampleItem {
   id: string;
   split: string;
+  dataset_kind?: "phenotype" | "multimodal";
   track_id: string;
   experiment: string;
   label: number;
   relative_time_s: number;
   frames: FrameInfo[];
   available_models?: InputContract[];
+  temp_c?: number;
+  rate_true?: number;
+  expected_stage_h?: number;
+  is_synthetic_arrest?: boolean;
 }
 
 export interface DatasetMeta {

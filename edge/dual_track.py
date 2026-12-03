@@ -42,13 +42,16 @@ def _preprocess_unit01(image_path: Path) -> torch.Tensor:
     with Image.open(image_path) as img:
         rgb = img.convert("RGB")
         w, h = rgb.size
-        if h <= w:
-            nh, nw = 232, int(round(w * 232.0 / h))
+        if w == 224 and h == 224:
+            crop = rgb
         else:
-            nw, nh = 232, int(round(h * 232.0 / w))
-        resized = rgb.resize((nw, nh), Image.BILINEAR)
-        top, left = (nh - 224) // 2, (nw - 224) // 2
-        crop = resized.crop((left, top, left + 224, top + 224))
+            if h <= w:
+                nh, nw = 232, int(round(w * 232.0 / h))
+            else:
+                nw, nh = 232, int(round(h * 232.0 / w))
+            resized = rgb.resize((nw, nh), Image.BILINEAR)
+            top, left = (nh - 224) // 2, (nw - 224) // 2
+            crop = resized.crop((left, top, left + 224, top + 224))
         arr = np.asarray(crop, dtype=np.float32) / 255.0
     return torch.from_numpy(np.transpose(arr, (2, 0, 1))).unsqueeze(0)
 
@@ -280,7 +283,97 @@ class DualTrackEngine:
             "sigma_h": sigma_h,
         }
 
-    def analyze_sample(self, sample: dict, data_root: Path, temp_c: float = 28.0) -> dict:
+    def _get_or_compute_track_b_baseline(
+        self, track_id: str, data_root: Path, early_frames: list[str] | None = None
+    ) -> tuple[np.ndarray, str | None]:
+        ref_b, matched_b = self._lookup_baseline(self._b_baselines, track_id)
+        if matched_b is not None:
+            return ref_b, matched_b
+        if early_frames:
+            feats = []
+            for rel in early_frames:
+                fp = (data_root / rel).resolve()
+                if fp.exists():
+                    _, fb = self._encode_pair(fp)
+                    feats.append(fb)
+            if feats:
+                base = np.mean(np.stack(feats, axis=0), axis=0).astype(np.float32)
+                self._b_baselines[track_id] = base
+                return base, track_id
+        return np.zeros((1280,), dtype=np.float32), None
+
+    def analyze_multimodal_sample(
+        self,
+        sample: dict,
+        data_root: Path,
+        temp_c: float | None = None,
+        early_frames: list[str] | None = None,
+    ) -> dict:
+        self.ensure_loaded()
+        t_val = float(temp_c if temp_c is not None else sample.get("temp_c", 28.0))
+        t_val = max(18.0, min(36.0, t_val))
+        frames = sample["frames"]
+        track_id = sample["track_id"]
+
+        fb_list = []
+        for f in frames:
+            _, fb = self._encode_pair((data_root / f["path"]).resolve())
+            fb_list.append(fb)
+
+        ref_b, matched_b = self._get_or_compute_track_b_baseline(track_id, data_root, early_frames)
+        db = np.stack([f - ref_b for f in fb_list], axis=0)
+        with torch.inference_mode():
+            s_vis_t, s_aux_t, z_norm_t = self._b_head(torch.from_numpy(db).unsqueeze(0))
+        s_gru = float(s_vis_t.item())
+        s_aux = float(s_aux_t.item())
+        # Short cold-start windows (<16 frames without full trajectory GRU warmup) use the
+        # trained cold-start-free per-frame stage head (s_aux) as apparent visual stage.
+        s_vis = s_aux if len(frames) < 16 else s_gru
+        z_norm = z_norm_t[0].numpy()
+
+        t_elapsed_h = float(sample["relative_time_s"]) / 3600.0
+        th = self._thermal_eval(t_val, t_elapsed_h)
+        residual_h = s_vis - th["s_env_sharpe_h"]
+        z_score = abs(residual_h) / max(th["sigma_h"], 1e-4)
+
+        p_cfg = self._b_card["track2_prototypes"]
+        b_idx = int(
+            np.clip(
+                math.floor(np.clip(s_vis, 0.0, float(p_cfg["max_stage_h"]) - 1e-4) / float(p_cfg["bin_width_h"])),
+                0,
+                len(self._b_protos) - 1,
+            )
+        )
+        proto_cos_dist = float(np.clip(1.0 - float(np.dot(z_norm, self._b_protos[b_idx])), 0.0, 2.0))
+        proto_p95 = float(p_cfg["global_p95_cos_dist"])
+
+        alert_logit = round(z_score - 2.0, 5)
+        normal_logit = round(2.0 - z_score, 5)
+        return {
+            "logits": [normal_logit, alert_logit],
+            "multimodal": {
+                "temp_c": round(t_val, 2),
+                "t_elapsed_h": round(t_elapsed_h, 3),
+                "rate_sharpe": round(th["rate_sharpe"], 4),
+                "stage_vis_h": round(s_vis, 4),
+                "stage_aux_h": round(s_aux, 4),
+                "stage_env_h": round(th["s_env_sharpe_h"], 4),
+                "residual_h": round(residual_h, 4),
+                "sigma_h": round(th["sigma_h"], 4),
+                "z_score": round(z_score, 4),
+                "proto_cos_dist": round(proto_cos_dist, 5),
+                "proto_p95": round(proto_p95, 5),
+                "matched_well_baseline": matched_b,
+            },
+        }
+
+    def analyze_sample(
+        self,
+        sample: dict,
+        data_root: Path,
+        temp_c: float = 28.0,
+        early_frames: list[str] | None = None,
+    ) -> dict:
         self.ensure_loaded()
         temp_c = max(18.0, min(36.0, float(temp_c)))
         frames = sample["frames"]
@@ -312,12 +405,15 @@ class DualTrackEngine:
 
         # Track B inference
         t_b0 = time.perf_counter()
-        ref_b, matched_b = self._lookup_baseline(self._b_baselines, track_id)
+        ref_b, matched_b = self._get_or_compute_track_b_baseline(track_id, data_root, early_frames)
         db = np.stack([f - ref_b for f in fb_list], axis=0)
         with torch.inference_mode():
             s_vis_t, s_aux_t, z_norm_t = self._b_head(torch.from_numpy(db).unsqueeze(0))
-        s_vis = float(s_vis_t.item())
+        s_gru = float(s_vis_t.item())
         s_aux = float(s_aux_t.item())
+        # Short cold-start windows (<16 frames without full trajectory GRU warmup) use the
+        # trained cold-start-free per-frame stage head (s_aux) as apparent visual stage.
+        s_vis = s_aux if len(frames) < 16 else s_gru
         z_norm = z_norm_t[0].numpy()
         b_ms = round((time.perf_counter() - t_b0) * 1000.0, 1)
 

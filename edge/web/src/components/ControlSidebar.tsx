@@ -83,9 +83,11 @@ export function ControlSidebar({
   statusError,
 }: ControlSidebarProps) {
   const datasetText =
-    dataset?.purpose === "official_test_demo_only"
-      ? "EmbryoNet 官方青鳉测试集 · 演示子集"
-      : "开发验证集";
+    selectedSample?.dataset_kind === "multimodal"
+      ? "KonDATA 10.48606/100 多温度青鳉实拍样本"
+      : dataset?.purpose === "official_test_demo_only"
+        ? "EmbryoNet 官方青鳉测试集 · 演示子集"
+        : "开发验证集";
 
   const currentSpec = modelSpecs[model];
   const supportedSet = new Set<BackendKey>(

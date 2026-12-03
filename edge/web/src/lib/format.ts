@@ -117,6 +117,34 @@ const KNOWN_TRACK_PROFILES: Record<string, TrackProfile> = {
     positionText: "210519 批次 · A001 孔第 10 号胚胎（与 #1 同孔）",
     note: "与正常 A001/#1 同一孔位的第 10 枚健康发育胚胎，用于复测模型对正常群体输出的稳定性。",
   },
+  "KonDATA_21C/21_0_230725_Medaka/E001": {
+    optionLabel: "21.0°C E001｜低温慢发育（实拍正常）",
+    badge: "21.0°C 低温 · 实拍健康胚胎",
+    tone: "green",
+    positionText: "KonDATA 21.0°C 批次 · E001 胚胎（发育倍速 0.43×）",
+    note: "21.0°C 低温培养的真实健康青鳉胚胎，发育速度不到常温一半。纯视觉容易误判偏慢，多模态结合水温后 s_vis 与 s_env 一致。",
+  },
+  "KonDATA_26C/26_0_230721_Medaka/E001": {
+    optionLabel: "26.0°C E001｜常温基准（实拍正常）",
+    badge: "26.0°C 常温 · 标准基准胚胎",
+    tone: "green",
+    positionText: "KonDATA 26.0°C 批次 · E001 胚胎（发育倍速 1.00×）",
+    note: "26.0°C 标准常温培养的真实健康青鳉胚胎，等效发育阶段与实际培养时长基本同步。",
+  },
+  "KonDATA_31C/31_0_230724_Medaka/E001": {
+    optionLabel: "31.0°C E001｜高温加速（实拍正常）",
+    badge: "31.0°C 高温 · 实拍健康胚胎",
+    tone: "amber",
+    positionText: "KonDATA 31.0°C 批次 · E001 胚胎（发育倍速 1.41×）",
+    note: "31.0°C 高温培养的真实健康青鳉胚胎，发育节奏明显加快，用于验证非线性温敏曲线在高温区的进度对账能力。",
+  },
+  "KonDATA_26C_Arrest6h/26_0_230721_Medaka/E002_arrest6h": {
+    optionLabel: "26.0°C E002｜停滞异常对照（反事实演示）",
+    badge: "26.0°C · 模拟停滞异常对照",
+    tone: "danger",
+    positionText: "KonDATA 26.0°C · E002 胚胎（中后期画面定格，时钟继续走）",
+    note: "基于真实 26.0°C E002 胚胎构造的停滞压力演示样本：发育至约 12 h 后画面定格而培养时长继续增长，用于展示 s_vis 明显落后于 s_env 并触发滞后预警。",
+  },
 };
 
 export function getTrackProfile(trackId: string): TrackProfile {
