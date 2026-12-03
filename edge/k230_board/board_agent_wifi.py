@@ -15,7 +15,7 @@ if "/sdcard/embryo_demo" not in sys.path:
     sys.path.append("/sdcard/embryo_demo")
 
 from model_manager import ModelManager
-from wifi_connect import ensure_network
+from wifi_connect import check_or_reconnect, ensure_network
 
 DEMO_DIR = "/sdcard/embryo_demo"
 CFG_PATH = DEMO_DIR + "/wifi_config.json"
@@ -143,19 +143,44 @@ def _discover_ap_client_webui(board_ip, port):
 
 
 def main():
-    cfg = json.loads(open(CFG_PATH).read())
+    with open(CFG_PATH, "r") as f:
+        cfg = json.loads(f.read())
     mode = cfg.get("mode", "wifi_sta")
     host = cfg["webui_host"].strip()
     port = int(cfg.get("webui_port", 8766))
-    _, board_ip = ensure_network(CFG_PATH)
+    net_state = [None, "0.0.0.0"]
+    net_state[0], net_state[1] = ensure_network(CFG_PATH)
     print("==========================================================")
-    print("  K230 网络模式:", mode, "| 本机 IP:", board_ip)
+    print("  K230 网络模式:", mode, "| 本机 IP:", net_state[1])
     print("  目标 Mac WebUI: http://{}:{}".format(host, port))
     print("==========================================================")
 
     current_req_id = [None]
     online_ok = [False]
     target_host = [host]
+
+    def refresh_link():
+        net_state[0], net_state[1] = check_or_reconnect(net_state[0], cfg)
+        if mode == "wifi_ap":
+            found_ip = _discover_ap_client_webui(net_state[1], port)
+            if found_ip:
+                target_host[0] = found_ip
+
+    def post_json_retry(path, payload, attempts=3):
+        last_err = None
+        for idx in range(attempts):
+            try:
+                return post_json(target_host[0], port, path, payload)
+            except Exception as err:
+                last_err = err
+                print("WARN POST {} 第 {}/{} 次失败: {}".format(path, idx + 1, attempts, repr(err)))
+                if idx + 1 < attempts:
+                    time.sleep(1.5)
+                    try:
+                        refresh_link()
+                    except Exception as net_err:
+                        print("WARN 无线重连尝试失败:", repr(net_err))
+        raise last_err
 
     def send_log(msg):
         print("BOARD_LOG", msg)
@@ -179,7 +204,7 @@ def main():
             "firmware": uname[2],
             "nncase": nn.version(),
             "transport": mode,
-            "ip": board_ip,
+            "ip": net_state[1],
             "gc_free_bytes": gc.mem_free(),
             "models": mgr.export_for_webui(),
         })
@@ -187,11 +212,7 @@ def main():
 
     while not online_ok[0]:
         try:
-            if mode == "wifi_ap":
-                found_ip = _discover_ap_client_webui(board_ip, port)
-                if found_ip:
-                    target_host[0] = found_ip
-                    print("  [自动发现] 已找到连入热点的 Mac WebUI:", found_ip)
+            refresh_link()
             register()
             print("=== K230 已成功上线并向 Mac WebUI ({}) 同步 {} 个模型! ===".format(target_host[0], len(mgr.specs)))
         except Exception as reg_err:
@@ -234,7 +255,7 @@ def main():
                         "track_id": task.get("track_id"),
                     },
                 )
-                post_json(target_host[0], port, "/api/board/result", {
+                post_json_retry("/api/board/result", {
                     "request_id": req_id,
                     "model_id": task["model_id"],
                     "logits": res["logits"],
@@ -244,28 +265,29 @@ def main():
                     "gc_free_bytes": res["gc_free_bytes"],
                     "quant_type": res["quant_type"],
                     "kmodel_bytes": res["kmodel_bytes"],
-                })
+                }, attempts=3)
             except Exception as task_err:
-                post_json(target_host[0], port, "/api/board/result", {
-                    "request_id": req_id,
-                    "model_id": task.get("model_id"),
-                    "error": repr(task_err),
-                })
+                try:
+                    post_json_retry("/api/board/result", {
+                        "request_id": req_id,
+                        "model_id": task.get("model_id"),
+                        "error": repr(task_err),
+                    }, attempts=2)
+                except Exception as rep_err:
+                    print("WARN 异常结果上报失败:", repr(rep_err))
             finally:
                 current_req_id[0] = None
                 last_hb = time.time()
         except Exception as loop_err:
             online_ok[0] = False
-            print("WARN 轮询中断，正在自动重连:", repr(loop_err))
-            time.sleep(3)
+            print("WARN 轮询中断，正在检查无线连接并自动重连:", repr(loop_err))
+            time.sleep(2.5)
             try:
-                if mode == "wifi_ap":
-                    found_ip = _discover_ap_client_webui(board_ip, port)
-                    if found_ip:
-                        target_host[0] = found_ip
+                refresh_link()
                 register()
-            except Exception:
-                pass
+                print("BOARD_LOG Wi-Fi 与 WebUI 已自动恢复连接:", target_host[0])
+            except Exception as rec_err:
+                print("WARN 自动重连尚未就绪:", repr(rec_err))
 
 
 if __name__ == "__main__":

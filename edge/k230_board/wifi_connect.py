@@ -64,12 +64,55 @@ def connect_wired_lan(timeout_s=10):
 
 
 def ensure_network(config_path=CONFIG_PATH):
-    cfg = json.loads(open(config_path).read())
+    with open(config_path, "r") as f:
+        cfg = json.loads(f.read())
     mode = cfg.get("mode", "wifi_sta")
     if mode == "lan":
         return connect_wired_lan(cfg.get("timeout_s", 10))
     if mode == "wifi_ap":
         return start_wifi_ap(cfg.get("ap_ssid", "K230_Embryo"), cfg.get("ap_password"))
+    return connect_wifi_sta(cfg["ssid"], cfg["password"], cfg.get("timeout_s", 15))
+
+
+def check_or_reconnect(net_obj, cfg):
+    """Verify wireless/LAN link health and transparently recover if dropped during heavy inference."""
+    mode = cfg.get("mode", "wifi_sta")
+    if mode == "lan":
+        try:
+            ip = net_obj.ifconfig()[0]
+            if ip and ip != "0.0.0.0":
+                return net_obj, ip
+        except Exception:
+            pass
+        print("BOARD_LOG 检测到有线网断开，正在重新获取 DHCP...")
+        return connect_wired_lan(cfg.get("timeout_s", 10))
+
+    if mode == "wifi_ap":
+        try:
+            if net_obj is not None and net_obj.active():
+                ip = net_obj.ifconfig()[0]
+                if ip and ip != "0.0.0.0":
+                    return net_obj, ip
+        except Exception:
+            pass
+        print("BOARD_LOG 检测到自建热点异常，正在重启热点...")
+        return start_wifi_ap(cfg.get("ap_ssid", "K230_Embryo"), cfg.get("ap_password"))
+
+    # wifi_sta mode
+    try:
+        if net_obj is not None and net_obj.isconnected():
+            ip = net_obj.ifconfig()[0]
+            if ip and ip != "0.0.0.0":
+                return net_obj, ip
+    except Exception:
+        pass
+    print("BOARD_LOG 检测到 Wi-Fi (STA) 断开，正在自动重连:", cfg.get("ssid", ""))
+    try:
+        if net_obj is not None:
+            net_obj.disconnect()
+    except Exception:
+        pass
+    time.sleep(0.5)
     return connect_wifi_sta(cfg["ssid"], cfg["password"], cfg.get("timeout_s", 15))
 
 

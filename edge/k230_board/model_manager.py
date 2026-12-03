@@ -95,7 +95,38 @@ class ModelManager:
         mid = card.get("id", fallback_id)
         runner = card.get("runner")
 
-        # 1) Split streaming two-file kmodel card (`cnn_kmodel` + `head_kmodel`)
+        # 1) Decoupled multimodal thermal-developmental split model (`cnn_stage.kmodel` + `gru_temp_head_stream.kmodel`)
+        if runner == "multimodal_stage":
+            cnn_path = _resolve_in_dir(folder, card.get("cnn_kmodel", "cnn_stage.kmodel"))
+            head_path = _resolve_in_dir(folder, card.get("head_kmodel", "gru_temp_head_stream.kmodel"))
+            if not (cnn_path and _exists(cnn_path) and head_path and _exists(head_path)):
+                return None
+            idx_rel = card.get("baseline_index", "well_baselines/baseline_index.json")
+            idx_path = _resolve_in_dir(folder, idx_rel)
+            total_bytes = os.stat(cnn_path)[6] + os.stat(head_path)[6]
+            env_branches = card.get("environmental_thermal_branch") or {}
+            return {
+                "id": mid,
+                "title": card.get("title", mid),
+                "runner": "multimodal_stage",
+                "input_contract": card.get("input_contract", "gru_dt"),
+                "model_dir": folder,
+                "cnn_kmodel_path": cnn_path,
+                "head_kmodel_path": head_path,
+                "baseline_index_path": idx_path if (idx_path and _exists(idx_path)) else None,
+                "feat_dim": int(card.get("feat_dim", 1280)),
+                "hidden_dim": int(card.get("hidden_dim", 64)),
+                "default_step_mode": card.get("default_step_mode", "auto"),
+                "default_temp_c": float(card.get("default_temp_c", 28.0)),
+                "sharpe_schoolfield": env_branches.get("sharpe_schoolfield") or card.get("sharpe_schoolfield"),
+                "uncertainty_band": card.get("uncertainty_band"),
+                "track2_prototypes": card.get("track2_prototypes"),
+                "kmodel_bytes": total_bytes,
+                "quant_type": card.get("quant_type", _detect_quant_type(cnn_path)),
+                "notes": card.get("notes", "K230 多模态解耦流式模型"),
+            }
+
+        # 2) Split streaming two-file kmodel card (`cnn_kmodel` + `head_kmodel`)
         if runner == "split_stream" or ("cnn_kmodel" in card and "head_kmodel" in card):
             cnn_path = _resolve_in_dir(folder, card.get("cnn_kmodel", "cnn.kmodel"))
             head_path = _resolve_in_dir(folder, card.get("head_kmodel", "gru_head_stream.kmodel"))

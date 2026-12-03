@@ -353,6 +353,20 @@ class WebWorkflowTest(unittest.TestCase):
         csv_text = self.client.get("/api/export.csv").text
         self.assertIn("CanMV K230 实物开发板", csv_text)
 
+    def test_board_stays_online_during_long_pending_inference(self):
+        ws = self.app.state.workspace
+        with ws.board_lock:
+            ws.board_info["last_seen"] = time.time() - 120.0
+            ws.board_pending.clear()
+        self.assertFalse(ws.is_board_online())
+        with ws.board_lock:
+            ws.board_pending["req-long"] = {"event": threading.Event(), "response": None}
+        try:
+            self.assertTrue(ws.is_board_online())
+        finally:
+            with ws.board_lock:
+                ws.board_pending.pop("req-long", None)
+
 
 if __name__ == "__main__":
     unittest.main()

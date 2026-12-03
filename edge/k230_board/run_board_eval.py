@@ -23,7 +23,7 @@ from model_manager import ModelManager
 CLASSES = ("NORMAL", "NODAL")
 
 # Set RUN_MODELS to e.g. ["v2_mobilenet_distilled"] if you only want to benchmark the new model quickly.
-RUN_MODELS = ["single", "v2_mobilenet_distilled", "gru_dt"]
+RUN_MODELS = ["single", "v2_mobilenet_distilled", "multimodal_mobilenet_v2_distilled", "gru_dt"]
 
 
 def _ref_for(item, model_id, step_mode="auto"):
@@ -62,6 +62,37 @@ def eval_model(mgr, samples, model_id, step_mode="auto"):
             max_diff = round(max(abs(res["logits"][0] - ref[0]), abs(res["logits"][1] - ref[1])), 5)
         gt = CLASSES[item["label"]]
         ok = res["predicted_class"] == gt
+        mm = res.get("multimodal")
+        if mm:
+            ref_s = item.get("ref_mm_1step_stage_h") if step_mode == "single_last" else item.get("ref_mm_4step_stage_h")
+            s_diff = round(abs(mm["stage_vis_h"] - ref_s), 4) if ref_s is not None else None
+            print(
+                "  {} | stage_vis={:.3f}h (ref={} diff={}) | s_env@28C={:.2f}h | cos_dist={} | pre={}ms inf={}ms".format(
+                    item["track_id"],
+                    mm["stage_vis_h"],
+                    ref_s,
+                    s_diff,
+                    mm["stage_env_h"],
+                    mm["proto_cos_dist"],
+                    res["preprocess_ms"],
+                    res["infer_ms"],
+                )
+            )
+            rows.append({
+                "track_id": item["track_id"],
+                "ground_truth": gt,
+                "correct": True,
+                "multimodal": mm,
+                "ref_stage_h": ref_s,
+                "stage_abs_diff": s_diff,
+                "load_ms": res["load_ms"],
+                "preprocess_ms": res["preprocess_ms"],
+                "infer_ms": res["infer_ms"],
+                "gc_free_bytes": res["gc_free_bytes"],
+                "feature_cache_hits": res.get("feature_cache_hits"),
+                "matched_well_baseline": res.get("matched_well_baseline"),
+            })
+            continue
         print(
             "  {} | gt={} pred={} ({}) | logits={} | ref={} diff={} | pre={}ms inf={}ms".format(
                 item["track_id"],
@@ -124,13 +155,13 @@ def main():
     }
 
     for mid in RUN_MODELS:
-        if mid == "v2_mobilenet_distilled":
+        if mid in ("v2_mobilenet_distilled", "multimodal_mobilenet_v2_distilled"):
             r1 = eval_model(mgr, samples, mid, step_mode="single_last")
             if r1:
-                report["evaluations"]["v2_mobilenet_distilled_1step"] = r1
+                report["evaluations"][mid + "_1step"] = r1
             r4 = eval_model(mgr, samples, mid, step_mode="auto")
             if r4:
-                report["evaluations"]["v2_mobilenet_distilled_4step"] = r4
+                report["evaluations"][mid + "_4step"] = r4
         else:
             r = eval_model(mgr, samples, mid, step_mode="auto")
             if r:

@@ -219,7 +219,7 @@ class Workspace:
         self.token = secrets.token_urlsafe(32)
 
         # Live CanMV K230 board state, reported models, task queue, and log buffer
-        self.board_lock = threading.Lock()
+        self.board_lock = threading.RLock()
         self.board_reported_models: dict[str, dict] = {}
         self.board_info: dict = {"online": False, "last_seen": None, "models": []}
         self.board_logs = deque(maxlen=250)
@@ -264,10 +264,15 @@ class Workspace:
             return entry
 
     def is_board_online(self) -> bool:
-        last = self.board_info.get("last_seen")
+        with self.board_lock:
+            last = self.board_info.get("last_seen")
+            has_pending = bool(self.board_pending)
         if last is None:
             return False
-        ttl = float(self.config.get("board_ttl_seconds", 45))
+        ttl = float(self.config.get("board_ttl_seconds", 90))
+        if has_pending:
+            timeout_s = float(self.config.get("board_timeout_seconds", 240))
+            ttl = max(ttl, timeout_s + 30.0)
         return (time.time() - last) <= ttl
 
     def _load_builtin_model(self, name: str):
