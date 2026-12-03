@@ -185,6 +185,7 @@ class BoardResultRequest(BaseModel):
     quant_type: str | None = None
     kmodel_sha256: str | None = None
     kmodel_bytes: int | None = None
+    multimodal: dict[str, object] | None = None
     error: str | None = None
 
 
@@ -625,6 +626,13 @@ class Workspace:
         slot["event"].set()
         if req.error:
             self.append_board_log(f"推理失败 [{req.request_id[:8]}]: {req.error}", level="error", request_id=req.request_id)
+        elif req.multimodal:
+            mm = req.multimodal
+            self.append_board_log(
+                f"推理完成 [{req.model_id or ''}] s_vis={mm.get('stage_vis_h')}h s_env={mm.get('stage_env_h')}h "
+                f"Δs={mm.get('residual_h')}h z={mm.get('z_score')} | pre={req.preprocess_ms}ms infer={req.infer_ms}ms",
+                request_id=req.request_id,
+            )
         else:
             self.append_board_log(
                 f"推理完成 [{req.model_id or ''}] logits={req.logits} | pre={req.preprocess_ms}ms infer={req.infer_ms}ms",
@@ -670,7 +678,7 @@ class Workspace:
                 raise RuntimeError("K230 返回的 logits 格式无效")
             spec = self.model_specs[name]
             qtype = resp.get("quant_type") or spec.get("board_quant_type") or spec.get("quant_type") or "float32"
-            return {
+            result_payload = {
                 "logits": [float(logits[0]), float(logits[1])],
                 "execution": f"CanMV K230 实物开发板 ({self.board_info.get('board_name', 'K230')} · nncase {self.board_info.get('nncase', '')})",
                 "quant_type": qtype,
@@ -680,6 +688,9 @@ class Workspace:
                 "board_load_ms": resp.get("load_ms"),
                 "gc_free_bytes": resp.get("gc_free_bytes"),
             }
+            if resp.get("multimodal"):
+                result_payload["multimodal"] = resp["multimodal"]
+            return result_payload
         finally:
             with self.board_lock:
                 self.board_pending.pop(request_id, None)

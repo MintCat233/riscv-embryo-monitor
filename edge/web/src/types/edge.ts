@@ -126,6 +126,20 @@ export interface ConfigResponse {
   board?: BoardInfo;
 }
 
+export interface MultimodalBoardPayload {
+  temp_c: number;
+  t_elapsed_h: number;
+  rate_sharpe: number;
+  stage_vis_h: number;
+  stage_aux_h: number;
+  stage_env_h: number;
+  residual_h: number;
+  sigma_h: number;
+  z_score: number;
+  proto_cos_dist?: number | null;
+  proto_p95?: number | null;
+}
+
 export interface BackendResult {
   backend: "pytorch" | "onnx" | "simulator" | "k230_board";
   logits: [number, number];
@@ -144,6 +158,7 @@ export interface BackendResult {
   board_preprocess_ms?: number | null;
   board_load_ms?: number | null;
   gc_free_bytes?: number | null;
+  multimodal?: MultimodalBoardPayload | null;
 }
 
 export interface PredictionRecord {

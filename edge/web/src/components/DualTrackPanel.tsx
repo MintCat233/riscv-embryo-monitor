@@ -263,57 +263,113 @@ export function DualTrackPanel({
           </div>
 
           {result ? (
-            <div className="space-y-2.5 text-xs">
-              <div className="grid grid-cols-2 gap-2">
-                <div className="rounded-md bg-white p-2 ring-1 ring-inset ring-[var(--line)]">
-                  <div className="text-[10px] text-[var(--muted)]">
-                    视觉等效发育阶段 s_vis
-                  </div>
-                  <div className="font-mono text-base font-semibold text-[var(--ink)]">
-                    {result.track_b.stage_vis_h.toFixed(2)} h
-                  </div>
-                </div>
-                <div className="rounded-md bg-white p-2 ring-1 ring-inset ring-[var(--line)]">
-                  <div className="text-[10px] text-[var(--muted)]">
-                    水温预期 s_env ({result.track_b.temp_c.toFixed(1)}°C)
-                  </div>
-                  <div className="font-mono text-base font-semibold text-[var(--green)]">
-                    {result.track_b.s_env_sharpe_h.toFixed(2)} h
-                  </div>
-                </div>
-              </div>
+            (() => {
+              const tb = result.track_b;
+              const absZ = Math.abs(tb.z_score);
+              const tempoAlert = absZ > 2.0;
+              const tempoVerdict = !tempoAlert
+                ? {
+                    label: "发育节律正常",
+                    cls: "bg-[var(--green-soft)] text-[var(--green)]",
+                  }
+                : tb.residual_h < 0
+                  ? {
+                      label: "发育滞后 / 停育预警",
+                      cls: "bg-[var(--danger-soft)] text-[var(--danger)]",
+                    }
+                  : {
+                      label: "发育超前 / 水温偏高预警",
+                      cls: "bg-[var(--amber-soft)] text-[var(--amber)]",
+                    };
+              const morphAlert =
+                tb.proto_p95 > 0 && tb.proto_cos_dist > tb.proto_p95;
 
-              <div className="grid grid-cols-3 gap-1.5 rounded-md bg-white p-2 text-[11px] ring-1 ring-inset ring-[var(--line)]">
-                <div>
-                  <div className="text-[10px] text-[var(--muted)]">速率 r(T)</div>
-                  <div className="font-mono text-[var(--ink)]">
-                    {result.track_b.rate_sharpe.toFixed(3)}×
+              return (
+                <div className="space-y-2.5 text-xs">
+                  {/* 1. 节律诊断结论 */}
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-[var(--muted)]">节律判定</span>
+                    <span
+                      className={`rounded-md px-2 py-0.5 font-semibold ${tempoVerdict.cls}`}
+                    >
+                      {tempoVerdict.label}
+                    </span>
                   </div>
-                </div>
-                <div>
-                  <div className="text-[10px] text-[var(--muted)]">线性EAT对比</div>
-                  <div className="font-mono text-[var(--ink)]">
-                    {result.track_b.s_env_eat_h.toFixed(1)} h
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[10px] text-[var(--muted)]">Track-2原型距</div>
-                  <div className="font-mono text-[var(--ink)]">
-                    {result.track_b.proto_cos_dist.toFixed(3)}
-                  </div>
-                </div>
-              </div>
 
-              <div className="text-[11px] leading-relaxed text-[var(--muted)]">
-                节律残差 Δs ={" "}
-                <span className="font-mono text-[var(--ink)]">
-                  {result.track_b.residual_h >= 0 ? "+" : ""}
-                  {result.track_b.residual_h.toFixed(2)} h
-                </span>
-                （σ={result.track_b.sigma_h.toFixed(2)} h，单帧辅助{" "}
-                {result.track_b.stage_aux_h.toFixed(1)} h；拖动水温滑块可实时观察非线性热失活曲线变化）
-              </div>
-            </div>
+                  {/* 2. 视觉发育进度 s_vis vs 水温预期进度 s_env */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="rounded-md bg-white p-2 ring-1 ring-inset ring-[var(--line)]">
+                      <div className="text-[10px] text-[var(--muted)]">
+                        视觉发育进度 (s_vis)
+                      </div>
+                      <div className="font-mono text-base font-semibold text-[var(--ink)]">
+                        {tb.stage_vis_h.toFixed(2)} h
+                      </div>
+                    </div>
+                    <div className="rounded-md bg-white p-2 ring-1 ring-inset ring-[var(--line)]">
+                      <div className="text-[10px] text-[var(--muted)]">
+                        水温预期进度 ({tb.temp_c.toFixed(1)}°C)
+                      </div>
+                      <div className="font-mono text-base font-semibold text-[var(--green)]">
+                        {tb.s_env_sharpe_h.toFixed(2)} h
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 3. 进度偏差 Δs 与正常允许范围 ±σ */}
+                  <div className="rounded-md bg-white p-2 text-[11px] ring-1 ring-inset ring-[var(--line)]">
+                    <div className="flex items-baseline justify-between">
+                      <span className="text-[var(--muted)]">
+                        进度偏差 (s_vis − s_env)
+                      </span>
+                      <span
+                        className={`font-mono font-semibold ${
+                          tempoAlert
+                            ? "text-[var(--danger)]"
+                            : "text-[var(--ink)]"
+                        }`}
+                      >
+                        {tb.residual_h >= 0 ? "+" : ""}
+                        {tb.residual_h.toFixed(2)} h
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[10px] text-[var(--muted)]">
+                      正常允许范围 ±{tb.sigma_h.toFixed(2)} h · 偏离{" "}
+                      <span className="font-mono text-[var(--ink)]">
+                        {absZ.toFixed(2)}σ
+                      </span>
+                      （超过 2.0σ 触发告警）
+                    </div>
+                  </div>
+
+                  {/* 4. 同阶段形态偏离（轨道 2 原型距离） */}
+                  <div className="flex items-center justify-between rounded-md bg-white px-2 py-1.5 text-[11px] ring-1 ring-inset ring-[var(--line)]">
+                    <span className="text-[var(--muted)]">同阶段形态偏离</span>
+                    <span className="flex items-center gap-1.5">
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          morphAlert
+                            ? "bg-[var(--amber-soft)] text-[var(--amber)]"
+                            : "bg-[var(--green-soft)] text-[var(--green)]"
+                        }`}
+                      >
+                        {morphAlert ? "形态偏离预警" : "形态正常"}
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--muted)]">
+                        {tb.proto_cos_dist.toFixed(3)} / {tb.proto_p95.toFixed(3)}
+                      </span>
+                    </span>
+                  </div>
+
+                  {/* 5. 辅助参考小字 */}
+                  <div className="text-[10px] leading-relaxed text-[var(--muted)]">
+                    非线性发育倍速 {tb.rate_sharpe.toFixed(3)}× · 线性积温参考{" "}
+                    {tb.s_env_eat_h.toFixed(1)} h · 培养时长{" "}
+                    {tb.t_elapsed_h.toFixed(1)} h
+                  </div>
+                </div>
+              );
+            })()
           ) : (
             <div className="space-y-1.5 text-xs text-[var(--muted)]">
               <p>

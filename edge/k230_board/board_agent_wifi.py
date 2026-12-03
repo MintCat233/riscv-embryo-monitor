@@ -265,6 +265,7 @@ def main():
                     "gc_free_bytes": res["gc_free_bytes"],
                     "quant_type": res["quant_type"],
                     "kmodel_bytes": res["kmodel_bytes"],
+                    "multimodal": res.get("multimodal"),
                 }, attempts=3)
             except Exception as task_err:
                 try:
