@@ -1,6 +1,7 @@
-# Mac: export, reference checks, and WebUI. nncase runs on Windows.
-onnx==1.17.0
-onnxruntime==1.20.1
-fastapi==0.115.6
-uvicorn==0.34.0
-httpx==0.28.1
+# WebUI, ONNX reference checks, and edge export (compatible with Python 3.10–3.14 on Windows/macOS/Linux)
+# Note: Also ensure torch, torchvision, numpy, and Pillow are installed in the same venv.
+onnx>=1.17.0
+onnxruntime>=1.20.1
+fastapi>=0.115.6
+uvicorn>=0.34.0
+httpx>=0.28.1
