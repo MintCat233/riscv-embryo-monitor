@@ -1,0 +1,406 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { Activity, Layers, Play, ShieldCheck, Thermometer } from "lucide-react";
+import type {
+  DiagnosisQuadrant,
+  DualTrackAnalyzeResult,
+  DualTrackInfo,
+  SampleItem,
+} from "@/types/edge";
+
+interface DualTrackPanelProps {
+  info: DualTrackInfo | null;
+  selectedSample: SampleItem | null;
+  result: DualTrackAnalyzeResult | null;
+  loading: boolean;
+  error: string | null;
+  onRun: (tempC: number) => void;
+}
+
+const TEMP_PRESETS = [21, 26, 28, 31, 36];
+
+const QUADRANTS: Array<{
+  key: DiagnosisQuadrant;
+  title: string;
+  desc: string;
+  tone: "green" | "amber" | "danger";
+}> = [
+  {
+    key: "healthy",
+    title: "正常健康发育",
+    desc: "表型正常 · 节律正常",
+    tone: "green",
+  },
+  {
+    key: "latent_morph_defect",
+    title: "隐性形态畸形预警",
+    desc: "轨道A检出Nodal · 节律未停",
+    tone: "amber",
+  },
+  {
+    key: "tempo_or_thermal_alert",
+    title: "早期停育 / 控温异常",
+    desc: "外形尚未溃解 · 轨道B滞后",
+    tone: "amber",
+  },
+  {
+    key: "compound_high_risk",
+    title: "高危复合异常（双轨共证）",
+    desc: "Nodal畸形 + 发育阶段滞后",
+    tone: "danger",
+  },
+];
+
+export function DualTrackPanel({
+  info,
+  selectedSample,
+  result,
+  loading,
+  error,
+  onRun,
+}: DualTrackPanelProps) {
+  const [tempC, setTempC] = useState<number>(info?.default_temp_c ?? 28.0);
+
+  useEffect(() => {
+    if (info?.default_temp_c) {
+      setTempC(info.default_temp_c);
+    }
+  }, [info?.default_temp_c]);
+
+  const available = Boolean(info?.available);
+  const canRun = available && Boolean(selectedSample) && !loading;
+
+  return (
+    <section className="mt-5 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 shadow-[0_1px_2px_rgba(32,48,45,0.04)]">
+      {/* Header & Controls */}
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 text-[var(--green)]" />
+            <h2 className="text-[15px] font-semibold text-[var(--ink)]">
+              双轨协同与跨模态互证工作区（去捷径表型轨 × 10 温度多模态时钟轨）
+            </h2>
+          </div>
+          <span
+            className={`rounded-md px-2.5 py-0.5 text-[11px] font-medium ${
+              available
+                ? "bg-[var(--green-soft)] text-[var(--green)]"
+                : "bg-[#f1f3f0] text-[var(--muted)]"
+            }`}
+          >
+            {available
+              ? "双轨蒸馏权重已就绪（K230 拆分同构）"
+              : "本地双轨权重未挂载"}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs">
+            <Thermometer className="h-3.5 w-3.5 text-[var(--green)]" />
+            <span className="text-[var(--muted)]">模拟水温</span>
+            <input
+              type="range"
+              min={18}
+              max={36}
+              step={0.5}
+              value={tempC}
+              disabled={!available || loading}
+              onChange={(e) => setTempC(Number(e.target.value))}
+              className="h-1.5 w-24 accent-[var(--green)]"
+              aria-label="模拟培养水温"
+            />
+            <span className="w-12 text-right font-mono font-semibold text-[var(--ink)]">
+              {tempC.toFixed(1)}°C
+            </span>
+            <div className="hidden items-center gap-1 sm:flex">
+              {TEMP_PRESETS.map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  disabled={!available || loading}
+                  onClick={() => setTempC(t)}
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                    Math.abs(tempC - t) < 0.01
+                      ? "bg-[var(--green)] text-white"
+                      : "bg-white text-[var(--muted)] ring-1 ring-inset ring-[var(--line)] hover:text-[var(--ink)]"
+                  }`}
+                >
+                  {t}°
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={!canRun}
+            onClick={() => onRun(tempC)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--green)] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[var(--green-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Play className="h-3.5 w-3.5" />
+            <span>{loading ? "双轨计算中…" : "运行双轨协同互证"}</span>
+          </button>
+        </div>
+      </div>
+
+      {error ? (
+        <div className="mb-3 rounded-lg border border-[#e7c4bd] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]">
+          {error}
+        </div>
+      ) : null}
+
+      {/* Main 3-Column Dual-Track View */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        {/* Track A Card */}
+        <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-subtle)] p-4">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <ShieldCheck className="h-4 w-4 text-[var(--green)]" />
+              <h3 className="text-xs font-semibold text-[var(--ink)]">
+                轨道 A · 去捷径蒸馏表型轨
+              </h3>
+            </div>
+            <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)] ring-1 ring-inset ring-[var(--line)]">
+              v2_mobilenet_distilled
+            </span>
+          </div>
+
+          {result ? (
+            <div className="space-y-2.5 text-xs">
+              <div className="flex items-baseline justify-between">
+                <span className="text-[var(--muted)]">表型判定</span>
+                <span
+                  className={`rounded-md px-2 py-0.5 font-semibold ${
+                    result.track_a.predicted_class === "NODAL"
+                      ? "bg-[var(--danger-soft)] text-[var(--danger)]"
+                      : "bg-[var(--green-soft)] text-[var(--green)]"
+                  }`}
+                >
+                  {result.track_a.predicted_class}（
+                  {(
+                    result.track_a.scores[result.track_a.predicted_class] * 100
+                  ).toFixed(2)}
+                  %）
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex justify-between text-[11px] text-[var(--muted)]">
+                  <span>NORMAL {(result.track_a.scores.NORMAL * 100).toFixed(1)}%</span>
+                  <span>NODAL {(result.track_a.scores.NODAL * 100).toFixed(1)}%</span>
+                </div>
+                <div className="flex h-2 overflow-hidden rounded-full bg-[#e4eae6]">
+                  <div
+                    className="bg-[var(--green)] transition-all"
+                    style={{ width: `${result.track_a.scores.NORMAL * 100}%` }}
+                  />
+                  <div
+                    className="bg-[var(--danger)] transition-all"
+                    style={{ width: `${result.track_a.scores.NODAL * 100}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5 rounded-md bg-white p-2 text-[11px] ring-1 ring-inset ring-[var(--line)]">
+                <div>
+                  <div className="text-[var(--muted)]">校准 Logits</div>
+                  <div className="font-mono text-[var(--ink)]">
+                    [{result.track_a.logits[0].toFixed(2)},{" "}
+                    {result.track_a.logits[1].toFixed(2)}]
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[var(--muted)]">官方参考标注</div>
+                  <div className="font-medium text-[var(--ink)]">
+                    {result.reference_label ?? "未标注"}
+                    {result.reference_label
+                      ? result.reference_label === result.track_a.predicted_class
+                        ? " ✓"
+                        : " ✗"
+                      : ""}
+                  </div>
+                </div>
+              </div>
+
+              {result.track_a.is_a001_challenge ? (
+                <div className="rounded-md bg-[var(--green-soft)] px-2.5 py-1.5 text-[11px] text-[var(--green)]">
+                  A 排挑战组 210423/A001：旧 gru_dt 因排位光照捷径误判，本去捷径流式模型经 5 KB 孔级早帧扣除已成功翻盘。
+                </div>
+              ) : null}
+
+              <div className="text-[11px] text-[var(--muted)]">
+                早帧基线：{result.track_a.matched_well_baseline ?? "零基线回退"} ·{" "}
+                {result.frames_used} 帧流式
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-1.5 text-xs text-[var(--muted)]">
+              <p>
+                官方 17,029 窗独立测试宏 F1{" "}
+                <strong className="text-[var(--ink)]">
+                  {info?.track_a.official_test_macro_f1_pct ?? "—"}%
+                </strong>
+                ，A 排难例 210423/A001 命中{" "}
+                <strong className="text-[var(--ink)]">
+                  {info?.track_a.a001_challenge_hits ?? "—"}
+                </strong>
+                。
+              </p>
+              <p className="text-[11px]">
+                点击右上角“运行双轨协同互证”，实时在当前选中胚胎上与多模态轨道联合验证。
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Track B Card */}
+        <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-subtle)] p-4">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Activity className="h-4 w-4 text-[var(--green)]" />
+              <h3 className="text-xs font-semibold text-[var(--ink)]">
+                轨道 B · 10 温度多模态时钟轨
+              </h3>
+            </div>
+            <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)] ring-1 ring-inset ring-[var(--line)]">
+              Sharpe-Schoolfield
+            </span>
+          </div>
+
+          {result ? (
+            <div className="space-y-2.5 text-xs">
+              <div className="grid grid-cols-2 gap-2">
+                <div className="rounded-md bg-white p-2 ring-1 ring-inset ring-[var(--line)]">
+                  <div className="text-[10px] text-[var(--muted)]">
+                    视觉等效发育阶段 s_vis
+                  </div>
+                  <div className="font-mono text-base font-semibold text-[var(--ink)]">
+                    {result.track_b.stage_vis_h.toFixed(2)} h
+                  </div>
+                </div>
+                <div className="rounded-md bg-white p-2 ring-1 ring-inset ring-[var(--line)]">
+                  <div className="text-[10px] text-[var(--muted)]">
+                    水温预期 s_env ({result.track_b.temp_c.toFixed(1)}°C)
+                  </div>
+                  <div className="font-mono text-base font-semibold text-[var(--green)]">
+                    {result.track_b.s_env_sharpe_h.toFixed(2)} h
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 rounded-md bg-white p-2 text-[11px] ring-1 ring-inset ring-[var(--line)]">
+                <div>
+                  <div className="text-[10px] text-[var(--muted)]">速率 r(T)</div>
+                  <div className="font-mono text-[var(--ink)]">
+                    {result.track_b.rate_sharpe.toFixed(3)}×
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-[var(--muted)]">线性EAT对比</div>
+                  <div className="font-mono text-[var(--ink)]">
+                    {result.track_b.s_env_eat_h.toFixed(1)} h
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-[var(--muted)]">Track-2原型距</div>
+                  <div className="font-mono text-[var(--ink)]">
+                    {result.track_b.proto_cos_dist.toFixed(3)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="text-[11px] leading-relaxed text-[var(--muted)]">
+                节律残差 Δs ={" "}
+                <span className="font-mono text-[var(--ink)]">
+                  {result.track_b.residual_h >= 0 ? "+" : ""}
+                  {result.track_b.residual_h.toFixed(2)} h
+                </span>
+                （σ={result.track_b.sigma_h.toFixed(2)} h，单帧辅助{" "}
+                {result.track_b.stage_aux_h.toFixed(1)} h；拖动水温滑块可实时观察非线性热失活曲线变化）
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-1.5 text-xs text-[var(--muted)]">
+              <p>
+                KonDATA 10 温度留一（LOTO）MAE{" "}
+                <strong className="text-[var(--ink)]">
+                  {info?.track_b.loto_10fold_mae_h ?? "—"} h
+                </strong>
+                （线性积温 {info?.track_b.loto_eat_mae_h ?? "—"} h，无温度{" "}
+                {info?.track_b.loto_notemp_mae_h ?? "—"} h）。
+              </p>
+              <p className="text-[11px]">
+                停滞 6h 检出 AUC{" "}
+                <strong className="text-[var(--ink)]">
+                  {info?.track_b.arrest_6h_auc ?? "—"}
+                </strong>
+                （早期拼接捷径反证组仅{" "}
+                <strong className="text-[var(--danger)]">
+                  {info?.track_b.shortcut_counterproof_arrest_auc ?? "—"}
+                </strong>
+                ）。
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* 2x2 Matrix & Cross-Dataset Evidence Card */}
+        <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-subtle)] p-4">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-[var(--ink)]">
+              2×2 综合孵化诊断矩阵 & 跨库互证
+            </h3>
+            {result ? (
+              <span className="font-mono text-[10px] text-[var(--muted)]">
+                {result.total_ms.toFixed(0)} ms
+              </span>
+            ) : null}
+          </div>
+
+          <div className="mb-2.5 grid grid-cols-2 gap-1.5">
+            {QUADRANTS.map((q) => {
+              const active = result?.diagnosis.quadrant === q.key;
+              const activeClass =
+                q.tone === "green"
+                  ? "border-[var(--green)] bg-[var(--green-soft)] text-[var(--green)]"
+                  : q.tone === "amber"
+                    ? "border-[var(--amber)] bg-[var(--amber-soft)] text-[var(--amber)]"
+                    : "border-[var(--danger)] bg-[var(--danger-soft)] text-[var(--danger)]";
+              return (
+                <div
+                  key={q.key}
+                  className={`rounded-md border px-2 py-1.5 text-[11px] transition-all ${
+                    active
+                      ? `${activeClass} font-semibold shadow-xs`
+                      : "border-[var(--line)] bg-white text-[var(--muted)] opacity-70"
+                  }`}
+                >
+                  <div className="leading-tight">{q.title}</div>
+                  <div className="mt-0.5 text-[10px] opacity-85">{q.desc}</div>
+                </div>
+              );
+            })}
+          </div>
+
+          {result ? (
+            <div className="rounded-md bg-white p-2 text-[11px] leading-relaxed text-[var(--ink)] ring-1 ring-inset ring-[var(--line)]">
+              <div className="font-semibold">{result.diagnosis.title}</div>
+              <div className="mt-0.5 text-[var(--muted)]">
+                {result.diagnosis.action}
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-md bg-white p-2 text-[11px] leading-relaxed text-[var(--muted)] ring-1 ring-inset ring-[var(--line)]">
+              <span className="font-medium text-[var(--ink)]">
+                跨库零样本实证：
+              </span>
+              {info?.cross_dataset_evidence.summary ??
+                "—"}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}

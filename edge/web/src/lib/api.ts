@@ -2,6 +2,8 @@ import type {
   BackendKey,
   BoardStatusSnapshot,
   ConfigResponse,
+  DualTrackAnalyzeResult,
+  DualTrackInfo,
   JobStatus,
   ModelKey,
   PredictionRecord,
@@ -103,6 +105,24 @@ export function savePredictionNote(
     {
       method: "PUT",
       body: JSON.stringify({ note }),
+    },
+    token
+  );
+}
+
+export function fetchDualTrackInfo(): Promise<DualTrackInfo> {
+  return apiRequest<DualTrackInfo>("/api/dual_track/info");
+}
+
+export function analyzeDualTrack(
+  payload: { sample_id: string; temp_c: number },
+  token: string
+): Promise<DualTrackAnalyzeResult> {
+  return apiRequest<DualTrackAnalyzeResult>(
+    "/api/dual_track/analyze",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
     },
     token
   );

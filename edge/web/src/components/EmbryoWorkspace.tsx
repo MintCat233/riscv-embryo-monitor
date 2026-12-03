@@ -3,9 +3,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Microscope } from "lucide-react";
 import {
+  analyzeDualTrack,
   clearBoardLogs,
   fetchBoardStatus,
   fetchConfig,
+  fetchDualTrackInfo,
   fetchHistory,
   fetchJob,
   reloadModels,
@@ -25,6 +27,8 @@ import type {
   BoardInfo,
   BoardLogEntry,
   ConfigResponse,
+  DualTrackAnalyzeResult,
+  DualTrackInfo,
   ModelKey,
   ModelSpec,
   PredictionRecord,
@@ -33,6 +37,7 @@ import type {
 } from "@/types/edge";
 import { BoardConsolePanel } from "./BoardConsolePanel";
 import { ControlSidebar } from "./ControlSidebar";
+import { DualTrackPanel } from "./DualTrackPanel";
 import { HistoryPanel } from "./HistoryPanel";
 import { ObservationPanel } from "./ObservationPanel";
 import { ResultsPanel } from "./ResultsPanel";
@@ -87,6 +92,11 @@ export function EmbryoWorkspace() {
 
   const [boardInfo, setBoardInfo] = useState<BoardInfo | null>(null);
   const [boardLogs, setBoardLogs] = useState<BoardLogEntry[]>([]);
+
+  const [dualTrackInfo, setDualTrackInfo] = useState<DualTrackInfo | null>(null);
+  const [dualTrackResult, setDualTrackResult] = useState<DualTrackAnalyzeResult | null>(null);
+  const [dualTrackLoading, setDualTrackLoading] = useState(false);
+  const [dualTrackError, setDualTrackError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const latestLogSeqRef = useRef(0);
@@ -175,6 +185,8 @@ export function EmbryoWorkspace() {
       setSelectedSampleId(firstId);
       setActiveResult(null);
       setResultState("idle");
+      setDualTrackResult(null);
+      setDualTrackError(null);
 
       const isOnline = boardOnlineOverride ?? Boolean(nextConfig.board?.online);
       setBackend((prev) =>
@@ -235,9 +247,10 @@ export function EmbryoWorkspace() {
           initialOnline
         );
 
-        const [rows, snap] = await Promise.all([
+        const [rows, snap, dtInfo] = await Promise.all([
           fetchHistory(),
           fetchBoardStatus(0).catch(() => null),
+          fetchDualTrackInfo().catch(() => null),
         ]);
         if (!cancelled) {
           setHistory(rows);
@@ -245,6 +258,9 @@ export function EmbryoWorkspace() {
             setBoardInfo(snap.board);
             setBoardLogs(snap.logs.slice(-250));
             latestLogSeqRef.current = snap.latest_seq;
+          }
+          if (dtInfo) {
+            setDualTrackInfo(dtInfo);
           }
         }
       } catch (err) {
@@ -483,6 +499,31 @@ export function EmbryoWorkspace() {
     setStatusError(false);
   };
 
+  const handleRunDualTrack = async (tempC: number) => {
+    if (!config || !selectedSample || dualTrackLoading) return;
+    setDualTrackLoading(true);
+    setDualTrackError(null);
+    try {
+      const res = await analyzeDualTrack(
+        { sample_id: selectedSample.id, temp_c: tempC },
+        config.token
+      );
+      if (mountedRef.current) {
+        setDualTrackResult(res);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setDualTrackError(
+          err instanceof Error ? err.message : "双轨协同互证失败"
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setDualTrackLoading(false);
+      }
+    }
+  };
+
   const currentSpec = modelSpecs[model];
   const boardOnline = Boolean(boardInfo?.online);
   const canRun = useMemo(() => {
@@ -583,6 +624,16 @@ export function EmbryoWorkspace() {
           />
         </div>
       </div>
+
+      {/* Dual-Track Multimodal Cross-Check Workspace */}
+      <DualTrackPanel
+        info={dualTrackInfo}
+        selectedSample={selectedSample}
+        result={dualTrackResult}
+        loading={dualTrackLoading}
+        error={dualTrackError}
+        onRun={handleRunDualTrack}
+      />
 
       {/* Live K230 Board Console */}
       <BoardConsolePanel

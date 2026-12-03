@@ -29,6 +29,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from dual_track import DualTrackEngine
 from edge_export import load_inputs
 from edge_worker import audit_modules
 from embryo.data import sha256_file
@@ -141,6 +142,11 @@ class NoteRequest(BaseModel):
     note: str = Field(max_length=2000)
 
 
+class DualTrackAnalyzeRequest(BaseModel):
+    sample_id: str
+    temp_c: float = 28.0
+
+
 class BoardModelItem(BaseModel):
     id: str
     title: str | None = None
@@ -226,6 +232,8 @@ class Workspace:
         self.board_log_seq = 0
         self.board_task_queue: queue.Queue = queue.Queue()
         self.board_pending: dict[str, dict] = {}
+        self.dual_track = DualTrackEngine(config=config)
+        self.dual_track_lock = threading.Lock()
 
         self.manifests, self.reports, self.model_specs = {}, {}, {}
         self.reload_models(initial=True)
@@ -914,6 +922,24 @@ def create_app(config):
         with workspace.board_lock:
             workspace.board_logs.clear()
         return {"cleared": True}
+
+    @app.get("/api/dual_track/info")
+    def dual_track_info():
+        return workspace.dual_track.info()
+
+    @app.post("/api/dual_track/analyze")
+    def dual_track_analyze(data: DualTrackAnalyzeRequest, request: Request):
+        authorize(request)
+        sample = workspace.samples.get(data.sample_id)
+        if sample is None:
+            raise HTTPException(400, "Unknown sample")
+        if not workspace.dual_track.is_available():
+            raise HTTPException(503, "双轨多模态本地权重未就绪")
+        try:
+            with workspace.dual_track_lock:
+                return workspace.dual_track.analyze_sample(sample, workspace.data_root, temp_c=data.temp_c)
+        except Exception as exc:
+            raise HTTPException(500, f"双轨分析失败: {exc}")
 
     @app.get("/api/image/{sample_id}/{index}")
     def image(sample_id: str, index: int):

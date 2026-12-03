@@ -187,3 +187,87 @@ export interface TimelineFrame extends FrameInfo {
 }
 
 export type ResultViewState = "idle" | "running" | "complete" | "history" | "failed";
+
+export interface DualTrackInfo {
+  available: boolean;
+  loaded: boolean;
+  default_temp_c: number;
+  temp_range_c: [number, number];
+  track_a: {
+    id: string;
+    title: string;
+    official_test_macro_f1_pct: number;
+    a001_challenge_hits: string;
+    demo_102_windows_acc: string;
+    k230_total_mb: number;
+  };
+  track_b: {
+    id: string;
+    title: string;
+    loto_10fold_mae_h: number;
+    loto_eat_mae_h: number;
+    loto_notemp_mae_h: number;
+    arrest_6h_auc: number;
+    delay_05x_auc: number;
+    shortcut_counterproof_arrest_auc: number;
+    k230_total_mb: number;
+  };
+  cross_dataset_evidence: {
+    zero_shot_normal_stage_h: string;
+    zero_shot_nodal_stage_h: string;
+    zero_shot_stage_lag_h: number;
+    summary: string;
+  };
+}
+
+export type DiagnosisQuadrant =
+  | "healthy"
+  | "latent_morph_defect"
+  | "tempo_or_thermal_alert"
+  | "compound_high_risk";
+
+export interface DualTrackAnalyzeResult {
+  sample_id: string;
+  track_id: string;
+  frames_used: number;
+  reference_label: PredictedClass | null;
+  total_ms: number;
+  track_a: {
+    model_id: string;
+    predicted_class: PredictedClass;
+    scores: {
+      NORMAL: number;
+      NODAL: number;
+    };
+    logits: [number, number];
+    matched_well_baseline: string | null;
+    is_a001_challenge: boolean;
+    head_ms: number;
+  };
+  track_b: {
+    model_id: string;
+    temp_c: number;
+    t_elapsed_h: number;
+    stage_vis_h: number;
+    stage_aux_h: number;
+    s_env_sharpe_h: number;
+    s_env_eat_h: number;
+    s_env_notemp_h: number;
+    rate_sharpe: number;
+    rate_eat: number;
+    residual_h: number;
+    sigma_h: number;
+    z_score: number;
+    proto_cos_dist: number;
+    proto_p95: number;
+    matched_well_baseline: string | null;
+    head_ms: number;
+  };
+  diagnosis: {
+    quadrant: DiagnosisQuadrant;
+    morph_alert: boolean;
+    tempo_alert: boolean;
+    title: string;
+    action: string;
+  };
+}

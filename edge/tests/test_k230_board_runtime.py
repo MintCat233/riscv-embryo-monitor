@@ -58,7 +58,11 @@ class _FakeKpuEnv:
 
             def outputs_size(self):
                 name = Path(self.path).name
+                if "temp_head" in name:
+                    return 4
                 if "head" in name:
+                    return 2
+                if "cnn_stage" in name:
                     return 2
                 return 1
 
@@ -81,6 +85,31 @@ class _FakeKpuEnv:
                     assert t.shape == (1, 1)
                     assert meta.shape == (1, 4, 3)
                     self.outputs = {0: _FakeTensor(np.array([[2.0, -1.5]], dtype=np.float32))}
+                elif "cnn_stage" in name:
+                    img = self.inputs[0]
+                    assert img.shape == (1, 3, 224, 224)
+                    assert float(img.min()) >= 0.0 and float(img.max()) <= 1.0
+                    env.cnn_calls += 1
+                    val = float(img.mean())
+                    self.outputs = {
+                        0: _FakeTensor(np.full((1, 1280), val, dtype=np.float32)),
+                        1: _FakeTensor(np.array([[15.0]], dtype=np.float32)),
+                    }
+                elif "temp_head" in name:
+                    df = self.inputs[0]
+                    h_prev = self.inputs[1]
+                    assert df.shape == (1, 1280)
+                    assert h_prev.shape == (1, 64)
+                    env.head_calls += 1
+                    sv = 16.5 + float(df.mean())
+                    zn = np.zeros((1, 64), dtype=np.float32)
+                    zn[0, 0] = 1.0
+                    self.outputs = {
+                        0: _FakeTensor(np.array([[sv]], dtype=np.float32)),
+                        1: _FakeTensor(np.array([[14.0]], dtype=np.float32)),
+                        2: _FakeTensor(zn),
+                        3: _FakeTensor(zn),
+                    }
                 elif "cnn" in name:
                     img = self.inputs[0]
                     assert img.shape == (1, 3, 224, 224)
@@ -177,6 +206,40 @@ class DecoupledK230RuntimeTest(unittest.TestCase):
             encoding="utf-8",
         )
 
+        # Model 4: Multimodal stage split model directory
+        mm_dir = self.demo_dir / "models" / "multimodal_mobilenet_v2_distilled"
+        (mm_dir / "well_baselines").mkdir(parents=True)
+        (mm_dir / "cnn_stage.kmodel").write_bytes(b"LDMK_cnn_stage_stub")
+        (mm_dir / "gru_temp_head_stream.kmodel").write_bytes(b"LDMK_temp_head_stub")
+        (mm_dir / "well_baselines" / "a001.bin").write_bytes(struct.pack("<1280f", *baseline.tolist()))
+        (mm_dir / "well_baselines" / "baseline_index.json").write_text(
+            json.dumps({"wells": {"Nodal/210423_Nodal_40_20_10_5uM/A001": "well_baselines/a001.bin"}}),
+            encoding="utf-8",
+        )
+        proto_vec = [1.0] + [0.0] * 63
+        (mm_dir / "model_card.json").write_text(
+            json.dumps({
+                "id": "multimodal_mobilenet_v2_distilled",
+                "title": "轨道B · 10温度多模态发育时钟",
+                "runner": "multimodal_stage",
+                "input_contract": "gru_dt",
+                "cnn_kmodel": "cnn_stage.kmodel",
+                "head_kmodel": "gru_temp_head_stream.kmodel",
+                "baseline_index": "well_baselines/baseline_index.json",
+                "feat_dim": 1280,
+                "hidden_dim": 64,
+                "default_temp_c": 28.0,
+                "quant_type": "float32",
+                "track2_prototypes": {
+                    "bin_width_h": 2.0,
+                    "max_stage_h": 42.0,
+                    "global_p95_cos_dist": 0.042,
+                    "prototypes": [proto_vec for _ in range(21)],
+                },
+            }),
+            encoding="utf-8",
+        )
+
         # Synthetic image files (byte value encodes pixel intensity)
         self.frames = []
         for idx, val in enumerate((128, 150, 180, 200)):
@@ -224,10 +287,11 @@ class DecoupledK230RuntimeTest(unittest.TestCase):
 
     def test_scan_hot_switch_and_all_three_runners_independently(self):
         mgr = self.model_manager.ModelManager(str(self.demo_dir), log_fn=lambda _: None)
-        self.assertEqual(set(mgr.specs.keys()), {"single", "gru_dt", "v2_mobilenet_distilled"})
+        self.assertEqual(set(mgr.specs.keys()), {"single", "gru_dt", "v2_mobilenet_distilled", "multimodal_mobilenet_v2_distilled"})
         self.assertEqual(mgr.specs["single"]["runner"], "single")
         self.assertEqual(mgr.specs["gru_dt"]["runner"], "gru_dt")
         self.assertEqual(mgr.specs["v2_mobilenet_distilled"]["runner"], "split_stream")
+        self.assertEqual(mgr.specs["multimodal_mobilenet_v2_distilled"]["runner"], "multimodal_stage")
         self.assertEqual(mgr.specs["v2_mobilenet_distilled"]["input_contract"], "gru_dt")
 
         meta4 = [[2.0, 0.0, 0.87], [0.66, 1.33, 0.92], [0.16, 0.5, 0.94], [0.0, 0.16, 0.95]]
@@ -282,10 +346,23 @@ class DecoupledK230RuntimeTest(unittest.TestCase):
         self.assertEqual(r_v2_1step["frames_evaluated"], 1)
         self.assertEqual(r_v2_1step["predicted_class"], "NODAL")
 
-        # 6) Exported metadata matches WebUI board registration contract
+        # 6) Switch to Model 4 (multimodal_stage runner)
+        r_mm = mgr.infer("multimodal_mobilenet_v2_distilled", {
+            "frame_paths": self.frames,
+            "frame_keys": self.frames,
+            "current_time_days": 0.95,
+            "track_id": "Nodal/210423_Nodal_40_20_10_5uM/A001/1",
+            "temp_c": 28.0,
+        })
+        self.assertEqual(r_mm["runner"], "multimodal_stage")
+        self.assertIn("multimodal", r_mm)
+        self.assertAlmostEqual(r_mm["multimodal"]["proto_cos_dist"], 0.0, places=4)
+        self.assertGreater(r_mm["multimodal"]["stage_vis_h"], 16.0)
+
+        # 7) Exported metadata matches WebUI board registration contract
         webui_list = mgr.export_for_webui()
         ids = {m["id"] for m in webui_list}
-        self.assertEqual(ids, {"single", "gru_dt", "v2_mobilenet_distilled"})
+        self.assertEqual(ids, {"single", "gru_dt", "v2_mobilenet_distilled", "multimodal_mobilenet_v2_distilled"})
         for item in webui_list:
             self.assertIn(item["input_contract"], ("single", "gru_dt"))
 
