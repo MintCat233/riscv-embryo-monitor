@@ -1,38 +1,18 @@
-"""Zero-config dynamic model scanner & memory-safe hot switcher for CanMV K230.
+"""Decoupled model discovery & memory-safe hot switcher for CanMV K230.
 
-Supports THREE ways to put models on the K230 SDCard (`/sdcard/embryo_demo/`):
-1. Built-in `/sdcard/embryo_demo/single.kmodel` & `gru_dt.kmodel`
-2. Bare `.kmodel` files dropped straight into `/sdcard/embryo_demo/models/*.kmodel`
-   (NO JSON config required! Automatically probes `kpu.inputs_size()`:
-    2 inputs -> `single` 1-frame contract, 3 inputs -> `gru_dt` 4-frame contract!)
-3. Optional `/sdcard/embryo_demo/models/<id>/model_card.json` if custom title/notes are desired.
+Responsibilities (strictly separated from preprocessing & per-model inference):
+  1. Discover models on `/sdcard/embryo_demo/` and `/sdcard/embryo_demo/models/`
+     via `model_card.json` (recommended) or bare `.kmodel` auto-probing.
+  2. Enforce single-active-runner memory hygiene: unload the previous runner and
+     shrink K230's memory pool before loading a new runner.
+  3. Dispatch uniform `infer()` requests to the active runner in `RUNNER_REGISTRY`.
 """
 import gc
 import json
-import math
 import os
-import time
-import ulab.numpy as np
 import nncase_runtime as nn
 
-try:
-    import cv2
-    HAS_CV2 = True
-except Exception:
-    HAS_CV2 = False
-
-FLOAT32 = getattr(np, "float32", np.float)
-CLASSES = ("NORMAL", "NODAL")
-MEAN = (0.485, 0.456, 0.406)
-INV_STD = (1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225)
-
-
-def _ticks():
-    return time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
-
-
-def _diff_ms(t0):
-    return time.ticks_diff(time.ticks_ms(), t0) if hasattr(time, "ticks_diff") else int(time.time() * 1000) - t0
+from runners import RUNNER_REGISTRY
 
 
 def _exists(path):
@@ -50,16 +30,20 @@ def _is_dir(path):
         return False
 
 
-def _probe_kmodel(kmodel_path):
-    """Inspect kmodel binary header for KPU/StackVM modules and probe input count."""
-    quant_type = "float32"
+def _detect_quant_type(kmodel_path):
     try:
         with open(kmodel_path, "rb") as f:
             head = f.read(256)
         if b"k230" in head:
-            quant_type = "quantized_kpu"
+            return "quantized_kpu"
     except Exception:
         pass
+    return "float32"
+
+
+def _probe_monolithic_kmodel(kmodel_path):
+    """Auto-detect legacy bare single-file kmodel contract via input/output counts."""
+    quant_type = _detect_quant_type(kmodel_path)
     kpu = nn.kpu()
     try:
         kpu.load_kmodel(kmodel_path)
@@ -74,6 +58,14 @@ def _probe_kmodel(kmodel_path):
     return ("single" if ins == 2 else "gru_dt"), quant_type
 
 
+def _resolve_in_dir(folder, rel_or_abs):
+    if not rel_or_abs:
+        return None
+    if rel_or_abs.startswith("/"):
+        return rel_or_abs
+    return folder.rstrip("/") + "/" + rel_or_abs
+
+
 class ModelManager:
     def __init__(self, demo_dir="/sdcard/embryo_demo", log_fn=None):
         self.demo_dir = demo_dir.rstrip("/")
@@ -81,7 +73,7 @@ class ModelManager:
         self.log_fn = log_fn
         self.specs = {}
         self.active_id = None
-        self.kpu = None
+        self.active_runner = None
         if not _exists(self.models_dir):
             try:
                 os.mkdir(self.models_dir)
@@ -96,25 +88,93 @@ class ModelManager:
         else:
             print("BOARD_LOG " + text)
 
+    def _parse_card_dir(self, folder, fallback_id):
+        card_file = folder + "/model_card.json"
+        with open(card_file, "r") as f:
+            card = json.loads(f.read())
+        mid = card.get("id", fallback_id)
+        runner = card.get("runner")
+
+        # 1) Split streaming two-file kmodel card (`cnn_kmodel` + `head_kmodel`)
+        if runner == "split_stream" or ("cnn_kmodel" in card and "head_kmodel" in card):
+            cnn_path = _resolve_in_dir(folder, card.get("cnn_kmodel", "cnn.kmodel"))
+            head_path = _resolve_in_dir(folder, card.get("head_kmodel", "gru_head_stream.kmodel"))
+            if not (cnn_path and _exists(cnn_path) and head_path and _exists(head_path)):
+                return None
+            idx_rel = card.get("baseline_index", "well_baselines/baseline_index.json")
+            idx_path = _resolve_in_dir(folder, idx_rel)
+            total_bytes = os.stat(cnn_path)[6] + os.stat(head_path)[6]
+            return {
+                "id": mid,
+                "title": card.get("title", mid),
+                "runner": "split_stream",
+                "input_contract": card.get("input_contract", "gru_dt"),
+                "model_dir": folder,
+                "cnn_kmodel_path": cnn_path,
+                "head_kmodel_path": head_path,
+                "baseline_index_path": idx_path if (idx_path and _exists(idx_path)) else None,
+                "feat_dim": int(card.get("feat_dim", 1280)),
+                "hidden_dim": int(card.get("hidden_dim", 64)),
+                "default_step_mode": card.get("default_step_mode", "auto"),
+                "kmodel_bytes": total_bytes,
+                "quant_type": card.get("quant_type", _detect_quant_type(cnn_path)),
+                "notes": card.get("notes", "K230 拆分流式模型"),
+            }
+
+        # 2) Legacy monolithic single-file kmodel card (`single` / `gru_dt`)
+        km_path = _resolve_in_dir(folder, card.get("kmodel", "model.kmodel"))
+        if not (km_path and _exists(km_path)):
+            return None
+        contract = card.get("input_contract")
+        if runner not in ("single", "gru_dt"):
+            if contract in ("single", "gru_dt"):
+                runner = contract
+                auto_q = _detect_quant_type(km_path)
+            else:
+                self.unload()
+                runner, auto_q = _probe_monolithic_kmodel(km_path)
+                contract = runner
+        else:
+            auto_q = _detect_quant_type(km_path)
+            if contract not in ("single", "gru_dt"):
+                contract = runner
+        if runner not in RUNNER_REGISTRY:
+            return None
+        return {
+            "id": mid,
+            "title": card.get("title", mid),
+            "runner": runner,
+            "input_contract": contract,
+            "model_dir": folder,
+            "kmodel_path": km_path,
+            "kmodel_bytes": os.stat(km_path)[6],
+            "quant_type": card.get("quant_type", auto_q),
+            "notes": card.get("notes", "K230 板端模型卡"),
+        }
+
     def scan(self):
-        """Auto-discover all kmodels on SDCard (both bare `.kmodel` files and `model_card.json` folders)."""
-        # Temporarily release active model if probing unknown bare kmodels is needed
+        """Discover all runnable models on SDCard without hardcoding inference logic."""
         found = {}
-        for builtin_id, title in (("single", "单帧 · MobileNetV2 + 时间"),
-                                  ("gru_dt", "多帧 · MobileNetV2 + Δt-GRU")):
+
+        # Built-in legacy baseline kmodels at demo_dir root
+        for builtin_id, title in (
+            ("single", "单帧 · MobileNetV2 + 时间"),
+            ("gru_dt", "多帧 · MobileNetV2 + Δt-GRU"),
+        ):
             p = self.demo_dir + "/" + builtin_id + ".kmodel"
             if _exists(p):
                 found[builtin_id] = {
                     "id": builtin_id,
                     "title": title,
+                    "runner": builtin_id,
                     "input_contract": builtin_id,
+                    "model_dir": self.demo_dir,
                     "kmodel_path": p,
                     "kmodel_bytes": os.stat(p)[6],
-                    "quant_type": "float32",
+                    "quant_type": _detect_quant_type(p),
                     "notes": "板端基准模型",
                 }
 
-        # Also check extra `*.kmodel` placed directly in demo_dir (other than single.kmodel / gru_dt.kmodel)
         scan_roots = [self.demo_dir]
         if _exists(self.models_dir):
             scan_roots.append(self.models_dir)
@@ -132,12 +192,14 @@ class ModelManager:
                         continue
                     self.unload()
                     try:
-                        contract, qtype = _probe_kmodel(full)
+                        contract, qtype = _probe_monolithic_kmodel(full)
                         if contract:
                             found[stem] = {
                                 "id": stem,
                                 "title": "{} ({})".format(stem, "单帧" if contract == "single" else "四帧"),
+                                "runner": contract,
                                 "input_contract": contract,
+                                "model_dir": folder_root,
                                 "kmodel_path": full,
                                 "kmodel_bytes": os.stat(full)[6],
                                 "quant_type": qtype,
@@ -150,38 +212,22 @@ class ModelManager:
                     default_km = full + "/model.kmodel"
                     if _exists(card_file):
                         try:
-                            card = json.loads(open(card_file).read())
-                            mid = card.get("id", entry)
-                            contract = card.get("input_contract")
-                            km_rel = card.get("kmodel", "model.kmodel")
-                            km_path = km_rel if km_rel.startswith("/") else (full + "/" + km_rel)
-                            if _exists(km_path):
-                                if contract not in ("single", "gru_dt"):
-                                    self.unload()
-                                    contract, auto_q = _probe_kmodel(km_path)
-                                else:
-                                    auto_q = "float32"
-                                if contract in ("single", "gru_dt"):
-                                    found[mid] = {
-                                        "id": mid,
-                                        "title": card.get("title", mid),
-                                        "input_contract": contract,
-                                        "kmodel_path": km_path,
-                                        "kmodel_bytes": os.stat(km_path)[6],
-                                        "quant_type": card.get("quant_type", auto_q),
-                                        "notes": card.get("notes", "K230 板端模型卡"),
-                                    }
+                            spec = self._parse_card_dir(full, entry)
+                            if spec:
+                                found[spec["id"]] = spec
                         except Exception as exc:
                             self.log("跳过无效 model_card " + full + ": " + repr(exc))
                     elif _exists(default_km) and entry not in found:
                         self.unload()
                         try:
-                            contract, qtype = _probe_kmodel(default_km)
+                            contract, qtype = _probe_monolithic_kmodel(default_km)
                             if contract:
                                 found[entry] = {
                                     "id": entry,
                                     "title": "{} ({})".format(entry, "单帧" if contract == "single" else "四帧"),
+                                    "runner": contract,
                                     "input_contract": contract,
+                                    "model_dir": full,
                                     "kmodel_path": default_km,
                                     "kmodel_bytes": os.stat(default_km)[6],
                                     "quant_type": qtype,
@@ -210,13 +256,11 @@ class ModelManager:
         return out
 
     def unload(self):
-        if self.kpu is not None:
+        if self.active_runner is not None:
             old = self.active_id
-            del self.kpu
-            self.kpu = None
+            self.active_runner.unload()
+            self.active_runner = None
             self.active_id = None
-            nn.shrink_memory_pool()
-            gc.collect()
             self.log("已卸载模型 {} | gc_free={}".format(old, gc.mem_free()))
 
     def switch(self, model_id):
@@ -224,108 +268,45 @@ class ModelManager:
             self.scan()
         if model_id not in self.specs:
             raise ValueError("板端未找到模型: " + str(model_id))
-        if self.active_id == model_id and self.kpu is not None:
+        if self.active_id == model_id and self.active_runner is not None and self.active_runner.is_loaded():
             self.log("复用常驻内存模型 {} (0 ms)".format(model_id))
             return self.specs[model_id], 0
+
         self.unload()
         spec = self.specs[model_id]
-        t0 = _ticks()
-        kpu = nn.kpu()
-        kpu.load_kmodel(spec["kmodel_path"])
-        load_ms = _diff_ms(t0)
-        self.kpu = kpu
+        runner_cls = RUNNER_REGISTRY.get(spec["runner"])
+        if runner_cls is None:
+            raise ValueError("未知的模型执行器 runner: " + str(spec["runner"]))
+        runner = runner_cls(spec, demo_dir=self.demo_dir, log_fn=self.log_fn)
+        load_ms = runner.load()
+        self.active_runner = runner
         self.active_id = model_id
         self.log(
-            "已加载模型 {} ({:.2f} MiB, {}) 耗时 {} ms | gc_free={}".format(
-                model_id, spec["kmodel_bytes"] / 1048576.0, spec["input_contract"], load_ms, gc.mem_free()
+            "已加载模型 {} ({:.2f} MiB, runner={}) 耗时 {} ms | gc_free={}".format(
+                model_id, spec["kmodel_bytes"] / 1048576.0, spec["runner"], load_ms, gc.mem_free()
             )
         )
         return spec, load_ms
 
-    def preprocess_pngs(self, full_or_rel_paths):
-        if not HAS_CV2:
-            raise RuntimeError("板端缺少 cv2 模块")
-        n = len(full_or_rel_paths)
-        plane_elems = 224 * 224
-        flat = np.zeros((n * 3 * plane_elems,), dtype=FLOAT32)
-        for idx, rel in enumerate(full_or_rel_paths):
-            full_path = rel if rel.startswith("/") else (self.demo_dir + "/" + rel)
-            bgr = cv2.imread(full_path)
-            if bgr is None:
-                raise RuntimeError("读取图片失败: " + full_path)
-            h, w = bgr.shape[0], bgr.shape[1]
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            del bgr
-            gc.collect()
-            new_h, new_w = (232, int(round(w * 232.0 / h))) if h <= w else (int(round(h * 232.0 / w)), 232)
-            resized = cv2.resize(rgb, (new_w, new_h))
-            del rgb
-            gc.collect()
-            top, left = (new_h - 224) // 2, (new_w - 224) // 2
-            crop = resized[top : top + 224, left : left + 224, :].copy()
-            del resized
-            gc.collect()
-            for c in range(3):
-                plane_u8 = crop[:, :, c].copy().reshape((plane_elems,))
-                ch = (np.array(plane_u8, dtype=FLOAT32) * (1.0 / 255.0) - MEAN[c]) * INV_STD[c]
-                del plane_u8
-                base = (idx * 3 + c) * plane_elems
-                flat[base : base + plane_elems] = ch
-                del ch
-            del crop
-            gc.collect()
-        return flat.reshape((n, 3, 224, 224))
+    def infer(self, model_id, frame_paths_or_req, current_time_days=0.0, metadata_4x3=None, track_id=None, **kwargs):
+        """Unified inference entry point.
 
-    def infer(self, model_id, frame_paths, current_time_days, metadata_4x3=None):
-        spec, load_ms = self.switch(model_id)
-        contract = spec["input_contract"]
-        use_paths = frame_paths[-1:] if contract == "single" else frame_paths
-        if len(use_paths) != (1 if contract == "single" else 4):
-            raise ValueError("帧数与模型契约不匹配: " + contract)
+        Accepts either:
+          - New clean dict call: `mgr.infer(model_id, {"frame_paths": [...], "track_id": ..., ...})`
+          - Legacy positional call: `mgr.infer(model_id, frame_paths, current_time_days, metadata_4x3)`
+        """
+        if isinstance(frame_paths_or_req, dict):
+            req = dict(frame_paths_or_req)
+        else:
+            req = {
+                "frame_paths": frame_paths_or_req,
+                "current_time_days": current_time_days,
+                "metadata": metadata_4x3,
+                "track_id": track_id,
+            }
+            req.update(kwargs)
 
-        self.log("开始图像预处理 ({} 帧)...".format(len(use_paths)))
-        t_pre = _ticks()
-        img_np = self.preprocess_pngs(use_paths)
-        cur_np = np.array([float(current_time_days)], dtype=FLOAT32).reshape((1, 1))
-        pre_ms = _diff_ms(t_pre)
-        self.log("预处理完成 ({} ms)，开始执行 K230 模型推理...".format(pre_ms))
-
-        t_inf = _ticks()
-        self.kpu.set_input_tensor(0, nn.from_numpy(img_np))
-        self.kpu.set_input_tensor(1, nn.from_numpy(cur_np))
-        if contract == "gru_dt":
-            if metadata_4x3 is None:
-                raise ValueError("gru_dt 模型缺少 metadata_4x3")
-            flat_meta = [float(v) for row in metadata_4x3 for v in row]
-            meta_np = np.array(flat_meta, dtype=FLOAT32).reshape((1, 4, 3))
-            self.kpu.set_input_tensor(2, nn.from_numpy(meta_np))
-        self.kpu.run()
-        out = self.kpu.get_output_tensor(0).to_numpy().reshape((2,))
-        inf_ms = _diff_ms(t_inf)
-
-        l0, l1 = float(out[0]), float(out[1])
-        m = l0 if l0 >= l1 else l1
-        p0, p1 = math.exp(l0 - m), math.exp(l1 - m)
-        s = p0 + p1
-        p0, p1 = p0 / s, p1 / s
-        pred_idx = 1 if l1 >= l0 else 0
-
-        del out, img_np, cur_np
-        if contract == "gru_dt":
-            del meta_np
-        gc.collect()
-
-        return {
-            "model_id": model_id,
-            "model_title": spec["title"],
-            "input_contract": contract,
-            "quant_type": spec["quant_type"],
-            "kmodel_bytes": spec["kmodel_bytes"],
-            "predicted_class": CLASSES[pred_idx],
-            "scores": {"NORMAL": round(p0, 6), "NODAL": round(p1, 6)},
-            "logits": [round(l0, 5), round(l1, 5)],
-            "load_ms": load_ms,
-            "preprocess_ms": pre_ms,
-            "infer_ms": inf_ms,
-            "gc_free_bytes": gc.mem_free(),
-        }
+        _, load_ms = self.switch(model_id)
+        result = self.active_runner.infer(req)
+        result["load_ms"] = load_ms
+        return result

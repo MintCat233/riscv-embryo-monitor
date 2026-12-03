@@ -226,9 +226,13 @@ def main():
                 send_log("已从 WebUI 拉取 {} 帧原图，准备执行模型 {}".format(len(local_pngs), task["model_id"]))
                 res = mgr.infer(
                     task["model_id"],
-                    local_pngs,
-                    task["current_time_days"],
-                    task.get("metadata"),
+                    {
+                        "frame_paths": local_pngs,
+                        "frame_keys": task.get("frame_urls"),
+                        "current_time_days": task["current_time_days"],
+                        "metadata": task.get("metadata"),
+                        "track_id": task.get("track_id"),
+                    },
                 )
                 post_json(target_host[0], port, "/api/board/result", {
                     "request_id": req_id,

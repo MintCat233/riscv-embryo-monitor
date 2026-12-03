@@ -104,6 +104,8 @@ def main() -> None:
                     "request_id": task["request_id"],
                     "model_id": task["model_id"],
                     "num_frames": len(urls),
+                    "frame_keys": urls,
+                    "track_id": task.get("track_id"),
                     "current_time_days": task["current_time_days"],
                     "metadata": task.get("metadata"),
                 })

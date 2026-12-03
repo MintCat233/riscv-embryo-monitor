@@ -71,7 +71,16 @@ def main():
                 req_id = cmd["request_id"]
                 n_f = int(cmd["num_frames"])
                 paths = ["{}/_ser_frame_{}.png".format(DEMO_DIR, i) for i in range(n_f)]
-                res = mgr.infer(cmd["model_id"], paths, cmd["current_time_days"], cmd.get("metadata"))
+                res = mgr.infer(
+                    cmd["model_id"],
+                    {
+                        "frame_paths": paths,
+                        "frame_keys": cmd.get("frame_keys"),
+                        "current_time_days": cmd["current_time_days"],
+                        "metadata": cmd.get("metadata"),
+                        "track_id": cmd.get("track_id"),
+                    },
+                )
                 res["request_id"] = req_id
                 send_packet("K230_RESULT", res)
         except Exception as exc:
