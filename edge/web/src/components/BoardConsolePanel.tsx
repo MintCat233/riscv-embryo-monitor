@@ -44,7 +44,7 @@ export function BoardConsolePanel({
           >
             {online
               ? `在线 · ${board?.board_name || "K230"}${board?.transport ? ` · ${board.transport}` : ""}${board?.ip ? ` (${board.ip})` : ""}${board?.nncase ? ` · nncase ${board.nncase}` : ""} · 已上报 ${board?.models.length ?? 0} 个模型`
-              : "未连接开发板（运行 board_agent_wifi.py 或串口桥接后自动同步）"}
+              : "未连接开发板"}
           </span>
         </div>
 
@@ -66,7 +66,7 @@ export function BoardConsolePanel({
       >
         {logs.length === 0 ? (
           <div className="text-[#8ba399]">
-            等待 K230 开发板连接或推理任务日志…（往 TF 卡 /sdcard/embryo_demo/models/ 拖入 .kmodel 即可零配置自动识别并出现在上方模型列表）
+            等待 K230 开发板连接或推理任务日志…
           </div>
         ) : (
           logs.map((item) => {

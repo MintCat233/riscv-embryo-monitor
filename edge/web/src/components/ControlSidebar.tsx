@@ -17,7 +17,7 @@ import type {
   ModelSpec,
   SampleItem,
 } from "@/types/edge";
-import { formatTrackCompact, formatTrackDot } from "@/lib/format";
+import { formatTrackDot, getTrackProfile } from "@/lib/format";
 
 interface ControlSidebarProps {
   tracks: string[];
@@ -122,21 +122,57 @@ export function ControlSidebar({
         onChange={(e) => onSelectTrack(e.target.value)}
         className="w-full rounded-md border border-[var(--line)] bg-white px-2.5 py-2 text-xs text-[var(--ink)] transition-colors hover:border-[var(--line-strong)] disabled:opacity-50"
       >
-        {tracks.map((trackId, index) => (
-          <option key={trackId} value={trackId}>
-            {String(index + 1).padStart(2, "0")} · {formatTrackCompact(trackId)}
-          </option>
-        ))}
+        {tracks.map((trackId, index) => {
+          const profile = getTrackProfile(trackId);
+          return (
+            <option key={trackId} value={trackId}>
+              {String(index + 1).padStart(2, "0")} · {profile.optionLabel}
+            </option>
+          );
+        })}
       </select>
 
-      <div className="mt-3 space-y-1.5 rounded-lg border border-[var(--line)] bg-[var(--surface-subtle)] p-2.5 text-[11px]">
-        <div className="break-all font-medium text-[var(--ink)]">
-          {selectedSample
-            ? `${selectedSample.experiment} / ${formatTrackDot(selectedSample.track_id)}`
-            : "未选择样本"}
-        </div>
-        <div className="text-[var(--muted)]">{datasetText}</div>
-      </div>
+      {(() => {
+        const activeProfile = selectedTrack
+          ? getTrackProfile(selectedTrack)
+          : null;
+        const badgeToneClass =
+          activeProfile?.tone === "danger"
+            ? "bg-[var(--danger-soft)] text-[var(--danger)]"
+            : activeProfile?.tone === "amber"
+              ? "bg-[var(--amber-soft)] text-[var(--amber)]"
+              : activeProfile?.tone === "green"
+                ? "bg-[var(--green-soft)] text-[var(--green)]"
+                : "bg-[#f1f3f0] text-[var(--muted)]";
+        return (
+          <div className="mt-3 space-y-2 rounded-lg border border-[var(--line)] bg-[var(--surface-subtle)] p-2.5 text-[11px]">
+            {activeProfile && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold ${badgeToneClass}`}
+                >
+                  {activeProfile.badge}
+                </span>
+              </div>
+            )}
+            <div className="font-medium text-[var(--ink)]">
+              {activeProfile
+                ? activeProfile.positionText
+                : selectedSample
+                  ? `${selectedSample.experiment} / ${formatTrackDot(selectedSample.track_id)}`
+                  : "未选择样本"}
+            </div>
+            {activeProfile && (
+              <p className="leading-relaxed text-[var(--ink)]/85">
+                {activeProfile.note}
+              </p>
+            )}
+            <div className="border-t border-[var(--line)] pt-1.5 text-[10px] text-[var(--muted)]">
+              {datasetText}
+            </div>
+          </div>
+        );
+      })()}
 
       <hr className="my-5 border-0 border-t border-[var(--line)]" />
 

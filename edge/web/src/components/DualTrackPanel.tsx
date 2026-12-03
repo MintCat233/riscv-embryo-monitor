@@ -79,7 +79,7 @@ export function DualTrackPanel({
           <div className="flex items-center gap-2">
             <Layers className="h-4 w-4 text-[var(--green)]" />
             <h2 className="text-[15px] font-semibold text-[var(--ink)]">
-              双轨协同与跨模态互证工作区（去捷径表型轨 × 10 温度多模态时钟轨）
+              双轨协同诊断工作区
             </h2>
           </div>
           <span
@@ -223,12 +223,6 @@ export function DualTrackPanel({
                 </div>
               </div>
 
-              {result.track_a.is_a001_challenge ? (
-                <div className="rounded-md bg-[var(--green-soft)] px-2.5 py-1.5 text-[11px] text-[var(--green)]">
-                  A 排挑战组 210423/A001：旧 gru_dt 因排位光照捷径误判，本去捷径流式模型经 5 KB 孔级早帧扣除已成功翻盘。
-                </div>
-              ) : null}
-
               <div className="text-[11px] text-[var(--muted)]">
                 早帧基线：{result.track_a.matched_well_baseline ?? "零基线回退"} ·{" "}
                 {result.frames_used} 帧流式
@@ -349,7 +343,7 @@ export function DualTrackPanel({
         <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-subtle)] p-4">
           <div className="mb-2 flex items-center justify-between gap-2">
             <h3 className="text-xs font-semibold text-[var(--ink)]">
-              2×2 综合孵化诊断矩阵 & 跨库互证
+              2×2 综合孵化诊断矩阵
             </h3>
             {result ? (
               <span className="font-mono text-[10px] text-[var(--muted)]">
@@ -390,15 +384,7 @@ export function DualTrackPanel({
                 {result.diagnosis.action}
               </div>
             </div>
-          ) : (
-            <div className="rounded-md bg-white p-2 text-[11px] leading-relaxed text-[var(--muted)] ring-1 ring-inset ring-[var(--line)]">
-              <span className="font-medium text-[var(--ink)]">
-                跨库零样本实证：
-              </span>
-              {info?.cross_dataset_evidence.summary ??
-                "—"}
-            </div>
-          )}
+          ) : null}
         </div>
       </div>
     </section>

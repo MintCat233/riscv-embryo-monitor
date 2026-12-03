@@ -61,6 +61,85 @@ export function formatTrackCompact(trackId: string): string {
   return trackId.split("/").slice(-2).join("/");
 }
 
+export interface TrackProfile {
+  /** Concise dropdown label distinguishing batch, well, embryo index, and role */
+  optionLabel: string;
+  /** Short badge text shown below dropdown */
+  badge: string;
+  /** Visual tone for the badge */
+  tone: "danger" | "amber" | "green" | "neutral";
+  /** Human-readable well & individual embryo meaning (e.g. A001 孔 · 第 1 号胚胎) */
+  positionText: string;
+  /** Plain-language explanation of this embryo's characteristics */
+  note: string;
+}
+
+const KNOWN_TRACK_PROFILES: Record<string, TrackProfile> = {
+  "Nodal/210423_Nodal_40_20_10_5uM/A001/1": {
+    optionLabel: "210423 A001 #1｜Nodal 难例（曾常错）",
+    badge: "A 排挑战难例 · 旧模型常错",
+    tone: "danger",
+    positionText: "210423 批次 · A001 孔第 1 号胚胎（共拍到同孔多枚）",
+    note: "位于 A 排的 Nodal 畸形胚胎（挑战组）。历史评测中旧版 gru_dt 因排位光照捷径曾在此组高频误判为 NORMAL，可用于对比新旧模型表现。",
+  },
+  "Nodal/210423_Nodal_40_20_10_5uM/A001/2": {
+    optionLabel: "210423 A001 #2｜Nodal 难例（同孔第2枚）",
+    badge: "A 排挑战难例 · 同孔复测",
+    tone: "danger",
+    positionText: "210423 批次 · A001 孔第 2 号胚胎（与 #1 同孔不同个体）",
+    note: "与 A001/#1 处于同一孔位（A001）内的第 2 枚 Nodal 畸形胚胎，同样位于 A 排挑战组，用于复测同孔不同个体的识别稳定性。",
+  },
+  "Nodal/210519_Nodal_7andHalfuM/C001/1": {
+    optionLabel: "210519 C001 #1｜Nodal 常规畸形",
+    badge: "常规 C 排 · Nodal 畸形",
+    tone: "amber",
+    positionText: "210519 批次 · C001 孔第 1 号胚胎",
+    note: "常规 C 排 Nodal 畸形样本（7.5 μM 药物诱导），光照排位与训练集一致，新旧模型均可稳定检出，适合作为常规畸形演示对照。",
+  },
+  "Nodal/210519_Nodal_7andHalfuM/C001/10": {
+    optionLabel: "210519 C001 #10｜Nodal 常规畸形（同孔第10枚）",
+    badge: "常规 C 排 · Nodal 畸形",
+    tone: "amber",
+    positionText: "210519 批次 · C001 孔第 10 号胚胎（与 #1 同孔）",
+    note: "与 C001/#1 同属 210519 批次 C001 孔的第 10 枚 Nodal 畸形胚胎，用于补充展示同孔不同个体的畸形演化过程。",
+  },
+  "Normal/210519_Normal/A001/1": {
+    optionLabel: "210519 A001 #1｜Normal 正常健康",
+    badge: "常规 A 排 · 正常健康胚胎",
+    tone: "green",
+    positionText: "210519 批次 · A001 孔第 1 号胚胎",
+    note: "标准健康发育的青鳉胚胎（位于常规 A 排），形态完整无 Nodal 缺陷，用于验证模型在健康胚胎上不误报。",
+  },
+  "Normal/210519_Normal/A001/10": {
+    optionLabel: "210519 A001 #10｜Normal 正常健康（同孔第10枚）",
+    badge: "常规 A 排 · 正常健康胚胎",
+    tone: "green",
+    positionText: "210519 批次 · A001 孔第 10 号胚胎（与 #1 同孔）",
+    note: "与正常 A001/#1 同一孔位的第 10 枚健康发育胚胎，用于复测模型对正常群体输出的稳定性。",
+  },
+};
+
+export function getTrackProfile(trackId: string): TrackProfile {
+  if (KNOWN_TRACK_PROFILES[trackId]) {
+    return KNOWN_TRACK_PROFILES[trackId];
+  }
+  const parts = trackId.split("/").filter(Boolean);
+  const cls = parts[0] ?? "";
+  const exp = parts[1] ?? "";
+  const well = parts[parts.length - 2] ?? "";
+  const embryoNo = parts[parts.length - 1] ?? "";
+  const batch = exp.split("_")[0] || exp;
+  const isNodal = cls.toLowerCase().includes("nodal");
+  const isNormal = cls.toLowerCase().includes("normal");
+  return {
+    optionLabel: `${batch ? `${batch} ` : ""}${well} #${embryoNo}${cls ? `｜${cls}` : ""}`,
+    badge: isNodal ? "Nodal 畸形样本" : isNormal ? "Normal 正常样本" : "测试样本",
+    tone: isNodal ? "amber" : isNormal ? "green" : "neutral",
+    positionText: `${batch ? `${batch} 批次 · ` : ""}${well} 孔第 ${embryoNo} 号胚胎`,
+    note: `来自 ${exp || "测试批次"}，斜杠后的 #${embryoNo} 表示同一孔位（${well}）内拍摄到的第 ${embryoNo} 枚独立胚胎个体。`,
+  };
+}
+
 export function getFrameKey(frame: FrameInfo): string {
   return `${frame.image_entry ?? frame.path}/${frame.frame_index}`;
 }

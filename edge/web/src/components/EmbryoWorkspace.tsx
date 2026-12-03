@@ -16,7 +16,6 @@ import {
 } from "@/lib/api";
 import {
   formatLocalTime,
-  formatModelFull,
   getFrameImageUrl,
   getFrameKey,
   getModelContract,
@@ -557,25 +556,9 @@ export function EmbryoWorkspace() {
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--green-soft)] text-[var(--green)]">
             <Microscope className="h-4 w-4" />
           </div>
-          <div>
-            <h1 className="text-[15px] font-semibold tracking-tight text-[var(--ink)]">
-              青鳉胚胎时序质量评估工作台
-            </h1>
-            <p className="text-[11px] text-[var(--muted)]">
-              CanMV K230 RISC-V 实物联调 · 动态模型热切换 · PyTorch / ONNX 对照
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="rounded-md bg-[var(--green-soft)] px-2.5 py-1 font-medium text-[var(--green)]">
-            {formatModelFull(model, modelSpecs)}
-          </span>
-          {config && (
-            <span className="rounded-md bg-[#f1f3f0] px-2.5 py-1 text-[var(--muted)]">
-              {config.samples.length} 个观察时点 · {config.models.length} 个模型
-            </span>
-          )}
+          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--ink)]">
+            青鳉胚胎时序质量评估工作台
+          </h1>
         </div>
       </header>
 
