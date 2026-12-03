@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import csv
 from datetime import datetime, timezone
+import hashlib
 import io
 import ipaddress
 import json
@@ -194,6 +195,14 @@ def _resolve_artifact(base_dir: Path, raw_path: str | None) -> Path | None:
     return p.resolve() if p.is_absolute() else (base_dir / p).resolve()
 
 
+def _catalog_sha256_matches(path: str | Path, expected: str) -> bool:
+    raw = Path(path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() == expected:
+        return True
+    normalized = raw.replace(b"\r\n", b"\n")
+    return hashlib.sha256(normalized).hexdigest() == expected
+
+
 class Workspace:
     def __init__(self, config):
         self.config = config
@@ -202,7 +211,7 @@ class Workspace:
         self.catalog = catalog
         self.external_catalog = config.get("inference_catalog_sha256")
         if self.external_catalog:
-            if (sha256_file(config["catalog"]) != self.external_catalog
+            if (not _catalog_sha256_matches(config["catalog"], self.external_catalog)
                     or catalog.get("purpose") != "official_test_demo_only"
                     or not catalog.get("not_for_calibration")):
                 raise ValueError("Official test inference catalog identity or purpose mismatch")
@@ -1045,7 +1054,7 @@ if __name__ == "__main__":
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", default=8766, type=int)
     args = p.parse_args()
-    app = create_app(json.loads(Path(args.config).read_text()))
+    app = create_app(json.loads(Path(args.config).read_text(encoding="utf-8")))
     atexit.register(app.state.workspace.close)
     import uvicorn
     uvicorn.run(app, host=args.host, port=args.port)
