@@ -1,21 +1,25 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Activity, Layers, Play, ShieldCheck, Thermometer } from "lucide-react";
+import { Activity, Cpu, Layers, Play, ShieldCheck, Thermometer } from "lucide-react";
 import type {
+  BoardInfo,
   DiagnosisQuadrant,
   DualTrackAnalyzeResult,
+  DualTrackBackend,
   DualTrackInfo,
   SampleItem,
 } from "@/types/edge";
 
 interface DualTrackPanelProps {
   info: DualTrackInfo | null;
+  boardInfo: BoardInfo | null;
+  latestBoardLog?: string | null;
   selectedSample: SampleItem | null;
   result: DualTrackAnalyzeResult | null;
   loading: boolean;
   error: string | null;
-  onRun: (tempC: number) => void;
+  onRun: (tempC: number, backend: DualTrackBackend) => void;
 }
 
 const TEMP_PRESETS = [21, 26, 28, 31, 36];
@@ -54,6 +58,8 @@ const QUADRANTS: Array<{
 
 export function DualTrackPanel({
   info,
+  boardInfo,
+  latestBoardLog,
   selectedSample,
   result,
   loading,
@@ -61,15 +67,47 @@ export function DualTrackPanel({
   onRun,
 }: DualTrackPanelProps) {
   const [tempC, setTempC] = useState<number>(info?.default_temp_c ?? 28.0);
+  const [dtBackend, setDtBackend] = useState<DualTrackBackend>("pytorch");
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
+
+  const boardOnline = Boolean(boardInfo?.online);
+  const boardModels = boardInfo?.models ?? [];
+  const boardHasDual =
+    boardOnline &&
+    boardModels.some((m) => !m.toLowerCase().includes("multimodal") && m !== "single") &&
+    boardModels.some((m) => m.toLowerCase().includes("multimodal"));
 
   useEffect(() => {
-    if (info?.default_temp_c) {
+    if (selectedSample?.temp_c !== undefined) {
+      setTempC(selectedSample.temp_c);
+    } else if (info?.default_temp_c) {
       setTempC(info.default_temp_c);
     }
-  }, [info?.default_temp_c]);
+  }, [selectedSample?.temp_c, info?.default_temp_c]);
 
-  const available = Boolean(info?.available);
-  const canRun = available && Boolean(selectedSample) && !loading;
+  useEffect(() => {
+    if (boardHasDual) {
+      setDtBackend("k230_board");
+    } else if (!boardOnline && dtBackend === "k230_board") {
+      setDtBackend("pytorch");
+    }
+  }, [boardHasDual, boardOnline, dtBackend]);
+
+  useEffect(() => {
+    if (!loading) {
+      setElapsedSec(0);
+      return;
+    }
+    const t0 = Date.now();
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - t0) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [loading]);
+
+  const localAvailable = Boolean(info?.available);
+  const backendReady = dtBackend === "k230_board" ? boardHasDual : localAvailable;
+  const canRun = backendReady && Boolean(selectedSample) && !loading;
 
   return (
     <section className="mt-5 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 shadow-[0_1px_2px_rgba(32,48,45,0.04)]">
@@ -82,20 +120,44 @@ export function DualTrackPanel({
               双轨协同诊断工作区
             </h2>
           </div>
-          <span
-            className={`rounded-md px-2.5 py-0.5 text-[11px] font-medium ${
-              available
-                ? "bg-[var(--green-soft)] text-[var(--green)]"
-                : "bg-[#f1f3f0] text-[var(--muted)]"
-            }`}
-          >
-            {available
-              ? "双轨蒸馏权重已就绪（K230 拆分同构）"
-              : "本地双轨权重未挂载"}
-          </span>
+          {result?.execution_label ? (
+            <span
+              className={`rounded-md px-2.5 py-0.5 text-[11px] font-medium ${
+                result.execution_backend === "k230_board"
+                  ? "bg-[var(--green-soft)] text-[var(--green)]"
+                  : "bg-[#f1f3f0] text-[var(--muted)]"
+              }`}
+            >
+              {result.execution_backend === "k230_board"
+                ? `实测来源：${result.execution_label}`
+                : `计算来源：${result.execution_label}`}
+            </span>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-white px-2 py-1 text-xs">
+            <Cpu className="h-3.5 w-3.5 text-[var(--green)]" />
+            <select
+              aria-label="双轨执行设备"
+              value={dtBackend}
+              disabled={loading}
+              onChange={(e) => setDtBackend(e.target.value as DualTrackBackend)}
+              className="bg-transparent text-xs text-[var(--ink)] outline-none disabled:opacity-50"
+            >
+              <option value="k230_board" disabled={!boardHasDual}>
+                {boardHasDual
+                  ? "CanMV K230 实物开发板（真实双轨）"
+                  : boardOnline
+                    ? "CanMV K230（板端缺少双轨模型）"
+                    : "CanMV K230 实物开发板（离线）"}
+              </option>
+              <option value="pytorch" disabled={!localAvailable}>
+                本机 CPU · PyTorch（快速预览）
+              </option>
+            </select>
+          </div>
+
           <div className="flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs">
             <Thermometer className="h-3.5 w-3.5 text-[var(--green)]" />
             <span className="text-[var(--muted)]">模拟水温</span>
@@ -105,7 +167,7 @@ export function DualTrackPanel({
               max={36}
               step={0.5}
               value={tempC}
-              disabled={!available || loading}
+              disabled={!backendReady || loading}
               onChange={(e) => setTempC(Number(e.target.value))}
               className="h-1.5 w-24 accent-[var(--green)]"
               aria-label="模拟培养水温"
@@ -118,7 +180,7 @@ export function DualTrackPanel({
                 <button
                   key={t}
                   type="button"
-                  disabled={!available || loading}
+                  disabled={!backendReady || loading}
                   onClick={() => setTempC(t)}
                   className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                     Math.abs(tempC - t) < 0.01
@@ -135,14 +197,33 @@ export function DualTrackPanel({
           <button
             type="button"
             disabled={!canRun}
-            onClick={() => onRun(tempC)}
+            onClick={() => onRun(tempC, dtBackend)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--green)] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[var(--green-hover)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Play className="h-3.5 w-3.5" />
-            <span>{loading ? "双轨计算中…" : "运行双轨协同互证"}</span>
+            <span>
+              {loading
+                ? `双轨计算中 (${elapsedSec}s)…`
+                : dtBackend === "k230_board"
+                  ? "在 K230 运行双轨"
+                  : "本机快速运行双轨"}
+            </span>
           </button>
         </div>
       </div>
+
+      {loading && dtBackend === "k230_board" ? (
+        <div className="mb-3 rounded-lg border border-[#b8d5c6] bg-[var(--green-soft)] px-3 py-2 text-xs text-[var(--green)]">
+          <div className="font-medium">
+            K230 实物板端正在依次执行轨道 A 与轨道 B（已耗时 {elapsedSec}s，每完成 1 帧自动汇报进度）…
+          </div>
+          {latestBoardLog ? (
+            <div className="mt-0.5 truncate font-mono text-[11px] opacity-85">
+              最新板端进度：{latestBoardLog}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {error ? (
         <div className="mb-3 rounded-lg border border-[#e7c4bd] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]">

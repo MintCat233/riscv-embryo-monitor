@@ -146,6 +146,7 @@ class NoteRequest(BaseModel):
 class DualTrackAnalyzeRequest(BaseModel):
     sample_id: str
     temp_c: float = 28.0
+    backend: str = "pytorch"
 
 
 class BoardModelItem(BaseModel):
@@ -679,13 +680,14 @@ class Workspace:
             )
         return {"accepted": True}
 
-    def infer_k230_board(self, name: str, contract: str, sample: dict, args):
+    def infer_k230_board(self, name: str, contract: str, sample: dict, args, temp_c_override: float | None = None):
         if not self.is_board_online():
             raise RuntimeError("CanMV K230 开发板当前未在线，请先在开发板运行上报脚本或串口桥接")
         request_id = uuid.uuid4().hex
         total_frames = len(sample["frames"])
         indices = [total_frames - 1] if contract == "single" else list(range(total_frames))
         frame_urls = [f"/api/image/{sample['id']}/{i}" for i in indices]
+        temp_val = float(temp_c_override if temp_c_override is not None else sample.get("temp_c", 28.0))
         task = {
             "request_id": request_id,
             "sample_id": sample["id"],
@@ -693,7 +695,7 @@ class Workspace:
             "model_id": name,
             "input_contract": contract,
             "current_time_days": float(args[1][0, 0].item()),
-            "temp_c": float(sample.get("temp_c", 28.0)),
+            "temp_c": temp_val,
             "metadata": args[2][0].tolist() if contract == "gru_dt" else None,
             "frame_urls": frame_urls,
         }
@@ -734,6 +736,128 @@ class Workspace:
         finally:
             with self.board_lock:
                 self.board_pending.pop(request_id, None)
+
+    def analyze_dual_track_on_board(self, sample: dict, temp_c: float) -> dict:
+        if not self.is_board_online():
+            raise RuntimeError("CanMV K230 开发板当前未在线，无法执行板端双轨推理")
+        with self.board_lock:
+            b_models = list(self.board_reported_models.keys())
+            b_name = str(self.board_info.get("board_name") or "K230")
+
+        track_a_id = (
+            "v2_mobilenet_distilled"
+            if "v2_mobilenet_distilled" in b_models
+            else next((m for m in b_models if "multimodal" not in m.lower() and m != "single"), None)
+        )
+        track_b_id = (
+            "multimodal_mobilenet_v2_distilled"
+            if "multimodal_mobilenet_v2_distilled" in b_models
+            else next((m for m in b_models if "multimodal" in m.lower()), None)
+        )
+        if not track_a_id or not track_b_id:
+            raise RuntimeError(
+                f"开发板缺少双轨模型（当前已上报：{b_models}；需同时包含表型模型与多模态模型）"
+            )
+
+        t0 = time.perf_counter()
+        sample_root = self.sample_root_for(sample)
+        args = load_inputs(sample, sample_root, "gru_dt")
+
+        self.append_board_log(f"双轨板端实跑 [1/2] 下发轨道 A ({track_a_id})...")
+        res_a = self.infer_k230_board(track_a_id, "gru_dt", sample, args, temp_c_override=temp_c)
+        lg_a = [float(res_a["logits"][0]), float(res_a["logits"][1])]
+        arr_a = np.array(lg_a, dtype=np.float64)
+        probs_a = np.exp(arr_a - arr_a.max())
+        probs_a = (probs_a / probs_a.sum()).tolist()
+        pred_a = "NODAL" if lg_a[1] >= lg_a[0] else "NORMAL"
+
+        self.append_board_log(f"双轨板端实跑 [2/2] 下发轨道 B ({track_b_id}, T={temp_c:.1f}°C)...")
+        res_b = self.infer_k230_board(track_b_id, "gru_dt", sample, args, temp_c_override=temp_c)
+        mm = res_b.get("multimodal") or {}
+        if not mm:
+            raise RuntimeError(
+                "开发板未回传 multimodal 字段，请先将新版 board_agent_wifi.py 覆盖到 TF 卡 /sdcard/embryo_demo/"
+            )
+
+        s_vis = float(mm.get("stage_vis_h", 0.0))
+        s_aux = float(mm.get("stage_aux_h", s_vis))
+        s_env = float(mm.get("stage_env_h", 0.0))
+        residual_h = float(mm.get("residual_h", s_vis - s_env))
+        sigma_h = float(mm.get("sigma_h", 1.2))
+        z_score = float(mm.get("z_score", abs(residual_h) / max(sigma_h, 1e-4)))
+        proto_dist = float(mm.get("proto_cos_dist") or 0.0)
+        proto_p95 = float(mm.get("proto_p95") or 0.0)
+        rate_ss = float(mm.get("rate_sharpe", 1.0))
+        t_el_h = float(mm.get("t_elapsed_h", float(sample["relative_time_s"]) / 3600.0))
+        # Estimate linear EAT reference for display parity
+        rate_eat = max(0.05, 0.068 * (float(temp_c) - 13.0))
+        s_env_eat = 1.0 + rate_eat * t_el_h
+
+        tempo_alert = abs(z_score) > 2.0
+        morph_alert = pred_a == "NODAL"
+        if not morph_alert and not tempo_alert:
+            quadrant = "healthy"
+            diag_title = "正常健康发育（K230 实板双轨一致）"
+            diag_action = "板端轨道 A 表型正常，轨道 B 发育进度与当前水温预期一致。"
+        elif morph_alert and not tempo_alert:
+            quadrant = "latent_morph_defect"
+            diag_title = "隐性形态畸形预警（K230 轨道 A 捕获）"
+            diag_action = "板端发育节律未明显异常，但轨道 A 检出 Nodal 表型特征，建议人工复核。"
+        elif not morph_alert and tempo_alert:
+            quadrant = "tempo_or_thermal_alert"
+            diag_title = "早期停育 / 控温失配预警（K230 轨道 B 捕获）"
+            diag_action = "板端表型未见 Nodal 畸形，但视觉发育进度明显偏离水温预期，建议核查温控与胚胎活力。"
+        else:
+            quadrant = "compound_high_risk"
+            diag_title = "高危复合异常（K230 实板双轨共证）"
+            diag_action = "板端同时检出 Nodal 形态畸形与发育节律显著偏离，建议优先隔离复核。"
+
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        gt_label = ("NORMAL", "NODAL")[int(sample["label"])] if sample.get("label") in (0, 1) else None
+        return {
+            "sample_id": sample["id"],
+            "track_id": sample["track_id"],
+            "frames_used": len(sample["frames"]),
+            "reference_label": gt_label,
+            "total_ms": total_ms,
+            "execution_backend": "k230_board",
+            "execution_label": f"CanMV K230 实物开发板 ({b_name})",
+            "track_a": {
+                "model_id": track_a_id,
+                "predicted_class": pred_a,
+                "scores": {"NORMAL": round(probs_a[0], 6), "NODAL": round(probs_a[1], 6)},
+                "logits": [round(lg_a[0], 5), round(lg_a[1], 5)],
+                "matched_well_baseline": None,
+                "is_a001_challenge": False,
+                "head_ms": float(res_a.get("board_infer_ms") or 0.0),
+            },
+            "track_b": {
+                "model_id": track_b_id,
+                "temp_c": round(float(temp_c), 1),
+                "t_elapsed_h": round(t_el_h, 2),
+                "stage_vis_h": round(s_vis, 3),
+                "stage_aux_h": round(s_aux, 3),
+                "s_env_sharpe_h": round(s_env, 3),
+                "s_env_eat_h": round(s_env_eat, 3),
+                "s_env_notemp_h": round(1.0 + t_el_h, 3),
+                "rate_sharpe": round(rate_ss, 4),
+                "rate_eat": round(rate_eat, 4),
+                "residual_h": round(residual_h, 3),
+                "sigma_h": round(sigma_h, 3),
+                "z_score": round(z_score, 3),
+                "proto_cos_dist": round(proto_dist, 5),
+                "proto_p95": round(proto_p95, 5),
+                "matched_well_baseline": None,
+                "head_ms": float(res_b.get("board_infer_ms") or 0.0),
+            },
+            "diagnosis": {
+                "quadrant": quadrant,
+                "morph_alert": morph_alert,
+                "tempo_alert": tempo_alert,
+                "title": diag_title,
+                "action": diag_action,
+            },
+        }
 
     def board_status_snapshot(self, since_seq: int = 0):
         with self.board_lock:
@@ -1011,16 +1135,26 @@ def create_app(config):
         sample = workspace.samples.get(data.sample_id)
         if sample is None:
             raise HTTPException(400, "Unknown sample")
+        if data.backend == "k230_board":
+            try:
+                return workspace.analyze_dual_track_on_board(sample, temp_c=data.temp_c)
+            except RuntimeError as exc:
+                raise HTTPException(503, str(exc))
+            except Exception as exc:
+                raise HTTPException(500, f"K230 板端双轨推理失败: {exc}")
         if not workspace.dual_track.is_available():
             raise HTTPException(503, "双轨多模态本地权重未就绪")
         try:
             with workspace.dual_track_lock:
-                return workspace.dual_track.analyze_sample(
+                out = workspace.dual_track.analyze_sample(
                     sample,
                     workspace.sample_root_for(sample),
                     temp_c=data.temp_c,
                     early_frames=workspace.multimodal_early_frames.get(sample["track_id"]),
                 )
+                out["execution_backend"] = "pytorch"
+                out["execution_label"] = "本机 CPU · PyTorch（快速预览）"
+                return out
         except Exception as exc:
             raise HTTPException(500, f"双轨分析失败: {exc}")
 

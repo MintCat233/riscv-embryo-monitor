@@ -246,12 +246,16 @@ export type DiagnosisQuadrant =
   | "tempo_or_thermal_alert"
   | "compound_high_risk";
 
+export type DualTrackBackend = "k230_board" | "pytorch";
+
 export interface DualTrackAnalyzeResult {
   sample_id: string;
   track_id: string;
   frames_used: number;
   reference_label: PredictedClass | null;
   total_ms: number;
+  execution_backend?: DualTrackBackend;
+  execution_label?: string;
   track_a: {
     model_id: string;
     predicted_class: PredictedClass;

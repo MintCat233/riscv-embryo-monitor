@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -23,6 +24,8 @@ interface ResultsPanelProps {
   resultState: ResultViewState;
   conversionReport: ConversionReport | undefined;
   modelSpec?: ModelSpec;
+  latestBoardLog?: string | null;
+  isBoardBackend?: boolean;
 }
 
 const STATE_LABEL: Record<ResultViewState, string> = {
@@ -48,7 +51,22 @@ export function ResultsPanel({
   resultState,
   conversionReport,
   modelSpec,
+  latestBoardLog,
+  isBoardBackend,
 }: ResultsPanelProps) {
+  const [runningSec, setRunningSec] = useState(0);
+
+  useEffect(() => {
+    if (resultState !== "running") {
+      setRunningSec(0);
+      return;
+    }
+    const t0 = Date.now();
+    const id = window.setInterval(() => {
+      setRunningSec(Math.floor((Date.now() - t0) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [resultState]);
   const targetFrame =
     selectedSample && selectedSample.frames.length > 0
       ? selectedSample.frames[selectedSample.frames.length - 1]
@@ -157,8 +175,17 @@ export function ResultsPanel({
 
       {/* Result Cards */}
       {resultState === "running" ? (
-        <div className="rounded-lg border border-dashed border-[var(--line-strong)] px-3 py-9 text-center text-xs text-[var(--muted)]">
-          正在推理…
+        <div className="rounded-lg border border-dashed border-[var(--line-strong)] px-3 py-7 text-center text-xs text-[var(--muted)]">
+          <div className="font-medium text-[var(--ink)]">
+            {isBoardBackend
+              ? `CanMV K230 实物推理中… 已耗时 ${runningSec}s`
+              : `正在推理… 已耗时 ${runningSec}s`}
+          </div>
+          {isBoardBackend && latestBoardLog ? (
+            <div className="mt-2 truncate rounded bg-[var(--surface-subtle)] px-2 py-1 font-mono text-[10px] text-[var(--green)]">
+              最新板端进度：{latestBoardLog}
+            </div>
+          ) : null}
         </div>
       ) : activeResult && activeResult.results.length > 0 ? (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-1">

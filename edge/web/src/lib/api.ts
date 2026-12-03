@@ -115,7 +115,7 @@ export function fetchDualTrackInfo(): Promise<DualTrackInfo> {
 }
 
 export function analyzeDualTrack(
-  payload: { sample_id: string; temp_c: number },
+  payload: { sample_id: string; temp_c: number; backend: "k230_board" | "pytorch" },
   token: string
 ): Promise<DualTrackAnalyzeResult> {
   return apiRequest<DualTrackAnalyzeResult>(

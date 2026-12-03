@@ -27,6 +27,7 @@ import type {
   BoardLogEntry,
   ConfigResponse,
   DualTrackAnalyzeResult,
+  DualTrackBackend,
   DualTrackInfo,
   ModelKey,
   ModelSpec,
@@ -518,13 +519,16 @@ export function EmbryoWorkspace() {
     setStatusError(false);
   };
 
-  const handleRunDualTrack = async (tempC: number) => {
+  const handleRunDualTrack = async (
+    tempC: number,
+    dtBackend: DualTrackBackend
+  ) => {
     if (!config || !selectedSample || dualTrackLoading) return;
     setDualTrackLoading(true);
     setDualTrackError(null);
     try {
       const res = await analyzeDualTrack(
-        { sample_id: selectedSample.id, temp_c: tempC },
+        { sample_id: selectedSample.id, temp_c: tempC, backend: dtBackend },
         config.token
       );
       if (mountedRef.current) {
@@ -533,7 +537,7 @@ export function EmbryoWorkspace() {
     } catch (err) {
       if (mountedRef.current) {
         setDualTrackError(
-          err instanceof Error ? err.message : "双轨协同互证失败"
+          err instanceof Error ? err.message : "双轨协同推理失败"
         );
       }
     } finally {
@@ -624,6 +628,12 @@ export function EmbryoWorkspace() {
             resultState={resultState}
             conversionReport={config?.reports?.[model]}
             modelSpec={currentSpec}
+            latestBoardLog={
+              boardLogs.length > 0 ? boardLogs[boardLogs.length - 1].line : null
+            }
+            isBoardBackend={
+              backend === "k230_board" || backend === "compare_board"
+            }
           />
         </div>
       </div>
@@ -631,6 +641,10 @@ export function EmbryoWorkspace() {
       {/* Dual-Track Multimodal Cross-Check Workspace */}
       <DualTrackPanel
         info={dualTrackInfo}
+        boardInfo={boardInfo}
+        latestBoardLog={
+          boardLogs.length > 0 ? boardLogs[boardLogs.length - 1].line : null
+        }
         selectedSample={selectedSample}
         result={dualTrackResult}
         loading={dualTrackLoading}

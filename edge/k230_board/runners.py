@@ -427,6 +427,8 @@ class SplitStreamGruRunner(BaseRunner):
         )
         for i, fpath in enumerate(use_paths):
             ckey = frame_keys[i] if i < len(frame_keys) else None
+            if len(use_paths) > 1:
+                self.log("拆分流式进度 {}/{}: 开始 CNN 特征编码...".format(i + 1, len(use_paths)))
             feat, p_ms, c_ms, hit = self._extract_feature(fpath, cache_key=ckey)
             total_pre_ms += p_ms
             total_cnn_ms += c_ms
@@ -681,6 +683,8 @@ class MultimodalStageRunner(BaseRunner):
         )
         for i, fpath in enumerate(use_paths):
             ckey = frame_keys[i] if i < len(frame_keys) else None
+            if len(use_paths) > 1:
+                self.log("多模态进度 {}/{}: 开始 CNN 特征编码...".format(i + 1, len(use_paths)))
             feat_ln, p_ms, c_ms, hit = self._extract_feature(fpath, cache_key=ckey)
             total_pre_ms += p_ms
             total_cnn_ms += c_ms
