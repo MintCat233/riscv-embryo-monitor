@@ -1,0 +1,807 @@
+#!/usr/bin/env python3
+"""
+Single-Fold LOTO Trainer for PRO 6000 (BF16 AMP + cudnn.benchmark) & M4 MPS/CPU.
+
+Executes one complete, strictly leak-free Leave-One-Temperature-Out fold:
+  Stage A: Visual Backbone fine-tuning (or ConvNeXt-Tiny -> MobileNetV2 KD)
+           with Per-Crop Z-Score + GPU domain randomization + stage-uniform batching.
+  Stage B: Feature extraction + strictly causal pre-LN early-baseline subtraction
+           + training-fold self-calibrated rate check + fitting all 4 thermal branches
+           STRICTLY on training temperatures.
+  Stage C: Multi-seed temporal head training (Causal LN-GRU / EarlyConcatShortcut /
+           SingleFrameMLP) with Anti-Step-Counting Tempo Warping + auxiliary frame loss
+           `L_seq + 0.3 * L_frame` (and optional teacher-head KD).
+           Fits heteroscedastic sigma_theta(T, s) on internal val & Track-2 prototypes on train.
+  Stage D: Full unseen-temperature normal evaluation + 10-scenario anomaly stress tests
+           + real-time checkpoint and JSON artifact persistence for automatic resume.
+"""
+import argparse
+import contextlib
+import json
+import math
+import random
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from augment import GPUVisualPreprocessor
+from config import ExperimentConfig, SPECIES_RATES_26C, get_ablation_presets, temp_to_tag
+from dataset import (
+    EmbryoTrack,
+    MedakaMultimodalCache,
+    StageUniformFrameSampler,
+    sample_sequence_batch,
+)
+from evaluation import (
+    eval_normal_residuals,
+    evaluate_anomaly_stress_suite,
+    predict_ensemble_sequence,
+)
+from models import (
+    StagePrototypeBank,
+    VisualBackbone,
+    build_temporal_head,
+    compute_causal_delta_features,
+    prenorm_feature_torch,
+)
+from thermal_models import (
+    UncertaintyBandModel,
+    estimate_self_calibrated_rates,
+    fit_all_thermal_branches,
+)
+
+
+def set_seed(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def select_device(device_arg: str = "auto") -> torch.device:
+    if device_arg != "auto":
+        return torch.device(device_arg)
+    if torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
+        return torch.device("cuda")
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def device_sync(device: torch.device):
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+def amp_context(device: torch.device, use_bf16: bool):
+    if device.type == "cuda" and use_bf16:
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+def check_finite_nested(obj, path: str = "root") -> List[str]:
+    """Recursively verify zero NaN / Inf values anywhere in result metrics."""
+    bad = []
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            bad.append(f"{path}={obj}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            bad.extend(check_finite_nested(v, f"{path}.{k}"))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            bad.extend(check_finite_nested(v, f"{path}[{i}]"))
+    return bad
+
+
+def _get_train_rate_map(
+    train_temps: List[float],
+    rate_source: str,
+    cache: MedakaMultimodalCache,
+    train_tracks: List[EmbryoTrack],
+    device: torch.device,
+    cfg: ExperimentConfig,
+) -> Tuple[Dict[float, float], Optional[dict]]:
+    """
+    Obtain training-temperature developmental rates strictly for train_temps:
+      - 'literature': verified Toulany et al. (2023) species rates normalized to 26 C
+      - 'self_calibrated': estimate relative rates directly from frozen ImageNet visual
+        trajectory alignment on train_temps ONLY (zero external rate labels!)
+    """
+    if rate_source == "literature":
+        return {t: float(SPECIES_RATES_26C[t]) for t in train_temps}, None
+
+    # Self-calibrated mode: extract initial frozen MobileNetV2 delta_f on train tracks only
+    pre = GPUVisualPreprocessor(use_zscore=cfg.use_zscore, use_aug=False).to(device)
+    init_bb = VisualBackbone(arch="mobilenet_v2", unfreeze_from=99, pretrained=True).to(device).eval()
+    emb_init = extract_track_features(cache, train_tracks, init_bb, pre, device, cfg)
+    del init_bb
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "mps":
+        torch.mps.empty_cache()
+
+    anchor_t = 26.0 if 26.0 in train_temps else min(train_temps, key=lambda x: (abs(x - 26.0), -x))
+    # Estimate self-calibrated rates in canonical 26 C units strictly from train_temps
+    rates, info = estimate_self_calibrated_rates(emb_init, anchor_temp=anchor_t, anchor_rate=1.0)
+    return rates, info
+
+
+@torch.inference_mode()
+def extract_track_features(
+    cache: MedakaMultimodalCache,
+    tracks: List[EmbryoTrack],
+    backbone: VisualBackbone,
+    pre: GPUVisualPreprocessor,
+    device: torch.device,
+    cfg: ExperimentConfig,
+    batch_size: int = 128,
+) -> List[dict]:
+    """Extract raw CNN features & compute strictly causal pre-LN early-baseline delta_f per embryo."""
+    backbone.eval()
+    pre.eval()
+    results = []
+    for tr in tracks:
+        imgs_u8 = cache.fetch_track_frames(tr)  # [L, 224, 224, 3]
+        L = len(imgs_u8)
+        raw_feats = np.empty((L, backbone.feat_dim), dtype=np.float32)
+        cnn_preds = np.empty(L, dtype=np.float32)
+        for s in range(0, L, batch_size):
+            e = min(L, s + batch_size)
+            x_u8 = torch.from_numpy(imgs_u8[s:e]).to(device, non_blocking=(device.type == "cuda"))
+            x = pre(x_u8, training=False)
+            with amp_context(device, cfg.use_bf16):
+                f, p = backbone(x)
+            raw_feats[s:e] = f.float().cpu().numpy()
+            cnn_preds[s:e] = p.float().cpu().numpy()
+
+        feat_in, f_ln, f_early = compute_causal_delta_features(
+            raw_feats=raw_feats,
+            hpf=tr.hpf,
+            use_early_sub=cfg.use_early_sub,
+            early_hpf_cutoff=cfg.early_hpf_cutoff,
+            early_min_frames=cfg.early_min_frames,
+        )
+        results.append({
+            "embryo_id": tr.embryo_id,
+            "temp_c": float(tr.temp_c),
+            "date": tr.date,
+            "dataset_name": tr.dataset_name,
+            "well_xy": tr.well_xy,
+            "hpf_init": float(tr.hpf_init),
+            "L": L,
+            "t_hpf": tr.hpf.copy(),
+            "t_elapsed": tr.t_elapsed_h.copy(),
+            "feat_in": feat_in,
+            "f_ln": f_ln,
+            "f_early": f_early,
+            "cnn_pred": cnn_preds,
+        })
+    device_sync(device)
+    return results
+
+
+def train_backbone_stage(
+    cache: MedakaMultimodalCache,
+    train_tracks: List[EmbryoTrack],
+    val_tracks: List[EmbryoTrack],
+    train_rate_map: Dict[float, float],
+    cfg: ExperimentConfig,
+    device: torch.device,
+    teacher_ckpt_path: Optional[Path] = None,
+) -> Tuple[VisualBackbone, GPUVisualPreprocessor, dict]:
+    """
+    Stage A: Train visual backbone with Per-Crop Z-Score + GPU domain randomization +
+    stage-uniform temperature-balanced batching (+ optional ConvNeXt-Tiny KD).
+    """
+    set_seed(cfg.seed)
+    pre = GPUVisualPreprocessor(use_zscore=cfg.use_zscore, use_aug=cfg.use_aug).to(device)
+    backbone = VisualBackbone(
+        arch=cfg.backbone,
+        unfreeze_from=cfg.unfreeze_from,
+        teacher_source=cfg.teacher_source,
+        pretrained=True,
+    ).to(device)
+
+    teacher: Optional[VisualBackbone] = None
+    feat_proj: Optional[nn.Linear] = None
+    if teacher_ckpt_path is not None and teacher_ckpt_path.exists():
+        t_ckpt = torch.load(teacher_ckpt_path, map_location="cpu", weights_only=False)
+        teacher = VisualBackbone(
+            arch=t_ckpt["arch"],
+            unfreeze_from=99,
+            teacher_source=t_ckpt.get("teacher_source", cfg.teacher_source),
+            pretrained=False,
+        ).to(device)
+        teacher.load_state_dict(t_ckpt["state_dict"])
+        teacher.eval()
+        for p in teacher.parameters():
+            p.requires_grad = False
+        feat_proj = nn.Linear(backbone.feat_dim, teacher.feat_dim).to(device)
+
+    sampler = StageUniformFrameSampler(
+        tracks=train_tracks,
+        rate_map=train_rate_map,
+        num_stage_bins=cfg.num_stage_bins,
+        stage_uniform=cfg.stage_uniform_sampling,
+        seed=cfg.seed,
+    )
+
+    # Prepare flat internal validation pool (strictly from training temperatures)
+    va_gidxs, va_targets = [], []
+    for tr in val_tracks:
+        r = train_rate_map[tr.temp_c]
+        va_gidxs.append(tr.global_indices)
+        va_targets.append(tr.hpf_init + r * tr.t_elapsed_h)
+    va_gidxs = np.concatenate(va_gidxs)
+    va_targets = np.concatenate(va_targets).astype(np.float32)
+
+    enc_params = [p for n, p in backbone.named_parameters() if p.requires_grad and not n.startswith("aux_head.")]
+    head_params = list(backbone.aux_head.parameters()) + (list(feat_proj.parameters()) if feat_proj is not None else [])
+    param_groups = []
+    if enc_params:
+        param_groups.append({"params": enc_params, "lr": cfg.cnn_lr})
+    param_groups.append({"params": head_params, "lr": cfg.cnn_head_lr})
+    trainable = enc_params + head_params
+
+    opt = torch.optim.AdamW(param_groups, weight_decay=cfg.cnn_weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.cnn_epochs), eta_min=1e-5)
+
+    best_val_mae = float("inf")
+    best_state = None
+    history = []
+    ep_times = []
+
+    for ep in range(1, cfg.cnn_epochs + 1):
+        device_sync(device)
+        t0 = time.perf_counter()
+        backbone.train()
+        if feat_proj is not None:
+            feat_proj.train()
+
+        loss_sum, gt_sum, kd_s_sum, kd_f_sum = 0.0, 0.0, 0.0, 0.0
+        for _ in range(cfg.cnn_steps_per_epoch):
+            g_idx, s_tgt, _, _ = sampler.sample_batch(cfg.cnn_batch_size)
+            imgs_u8 = cache.fetch_frames_by_global_indices(g_idx)
+            x_u8 = torch.from_numpy(imgs_u8).to(device, non_blocking=(device.type == "cuda"))
+            y = torch.from_numpy(s_tgt).to(device, non_blocking=(device.type == "cuda"))
+
+            opt.zero_grad(set_to_none=True)
+            with amp_context(device, cfg.use_bf16):
+                x = pre(x_u8, training=True)
+                s_feat, s_pred = backbone(x)
+                loss_gt = F.smooth_l1_loss(s_pred, y, beta=0.5)
+                loss = loss_gt
+
+                if teacher is not None and feat_proj is not None:
+                    with torch.no_grad():
+                        t_feat, t_pred = teacher(x)
+                    loss_kd_s = F.smooth_l1_loss(s_pred, t_pred, beta=0.5)
+                    s_p = F.normalize(feat_proj(prenorm_feature_torch(s_feat)), dim=-1)
+                    t_n = F.normalize(prenorm_feature_torch(t_feat), dim=-1)
+                    loss_kd_f = (1.0 - (s_p * t_n).sum(dim=-1)).mean()
+                    loss = (
+                        (1.0 - cfg.kd_stage_alpha) * loss_gt
+                        + cfg.kd_stage_alpha * loss_kd_s
+                        + cfg.kd_feat_beta * loss_kd_f
+                    )
+                    kd_s_sum += float(loss_kd_s.item())
+                    kd_f_sum += float(loss_kd_f.item())
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable, 5.0)
+            opt.step()
+            loss_sum += float(loss.item())
+            gt_sum += float(loss_gt.item())
+
+        sched.step()
+        device_sync(device)
+        ep_s = time.perf_counter() - t0
+        ep_times.append(ep_s)
+
+        # Internal validation MAE
+        backbone.eval()
+        vp = []
+        with torch.inference_mode():
+            for s in range(0, len(va_gidxs), 128):
+                batch_u8 = cache.fetch_frames_by_global_indices(va_gidxs[s:s + 128])
+                x_u8 = torch.from_numpy(batch_u8).to(device, non_blocking=(device.type == "cuda"))
+                with amp_context(device, cfg.use_bf16):
+                    _, pred = backbone(pre(x_u8, training=False))
+                vp.append(pred.float().cpu().numpy())
+        vp = np.concatenate(vp)
+        val_mae = float(np.abs(vp - va_targets).mean())
+        rec = {
+            "epoch": ep,
+            "train_loss": round(loss_sum / max(1, cfg.cnn_steps_per_epoch), 5),
+            "gt_loss": round(gt_sum / max(1, cfg.cnn_steps_per_epoch), 5),
+            "val_mae_h": round(val_mae, 4),
+            "epoch_s": round(ep_s, 2),
+        }
+        if teacher is not None:
+            rec["kd_stage_loss"] = round(kd_s_sum / max(1, cfg.cnn_steps_per_epoch), 5)
+            rec["kd_feat_loss"] = round(kd_f_sum / max(1, cfg.cnn_steps_per_epoch), 5)
+        history.append(rec)
+        print(
+            f"  [CNN {cfg.backbone} ep {ep:2d}/{cfg.cnn_epochs}] "
+            f"loss={rec['train_loss']:.4f} val_mae={val_mae:.3f}h ({ep_s:.1f}s)",
+            flush=True,
+        )
+        if val_mae < best_val_mae:
+            best_val_mae = val_mae
+            best_state = {k: v.detach().cpu().clone() for k, v in backbone.state_dict().items()}
+
+    if best_state is not None:
+        backbone.load_state_dict(best_state)
+    backbone.eval()
+    stats = {
+        "backbone": cfg.backbone,
+        "distilled_from_teacher": teacher is not None,
+        "epochs": cfg.cnn_epochs,
+        "steps_per_epoch": cfg.cnn_steps_per_epoch,
+        "batch_size": cfg.cnn_batch_size,
+        "avg_epoch_s": round(float(np.mean(ep_times)), 2),
+        "total_s": round(float(np.sum(ep_times)), 2),
+        "best_internal_val_mae_h": round(best_val_mae, 4),
+        "history": history,
+    }
+    return backbone, pre, stats
+
+
+def train_temporal_heads_stage(
+    tr_embs: List[dict],
+    va_embs: List[dict],
+    train_rate_map: Dict[float, float],
+    cfg: ExperimentConfig,
+    device: torch.device,
+    teacher_val_preds: Optional[Dict[str, np.ndarray]] = None,
+) -> Tuple[List[nn.Module], List[dict]]:
+    """
+    Stage C: Train multi-seed causal temporal head (or early_concat_shortcut / single_frame_mlp).
+    Uses Anti-Step-Counting Tempo Warping + Auxiliary Per-Frame Loss (L_seq + 0.3 * L_frame).
+    Note: Small RNN heads run faster on CPU on Apple MPS (avoids per-timestep Metal overhead),
+    and run directly on CUDA GPU on PRO 6000.
+    """
+    head_dev = device if device.type == "cuda" else torch.device("cpu")
+    D = int(tr_embs[0]["feat_in"].shape[1])
+
+    models: List[nn.Module] = []
+    stats_list: List[dict] = []
+
+    for seed in cfg.head_seeds:
+        set_seed(seed)
+        rng = random.Random(seed)
+        model = build_temporal_head(
+            head_type=cfg.head_type,
+            feat_dim=D,
+            proj_dim=cfg.head_proj_dim,
+            hidden_dim=cfg.head_hidden_dim,
+            dropout=cfg.head_dropout,
+        ).to(head_dev)
+
+        opt = torch.optim.AdamW(model.parameters(), lr=cfg.head_lr, weight_decay=cfg.head_weight_decay)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.head_epochs), eta_min=5e-5)
+
+        best_val = float("inf")
+        best_state = None
+        ep_ms = []
+
+        for _ in range(cfg.head_epochs):
+            t0 = time.perf_counter()
+            model.train()
+            for _ in range(cfg.head_steps_per_epoch):
+                Xn, Yn, Tn, ten = sample_sequence_batch(
+                    emb_feats_list=tr_embs,
+                    rate_map=train_rate_map,
+                    batch_size=cfg.head_batch_size,
+                    seq_len=cfg.head_seq_len,
+                    rng=rng,
+                    anti_step_warp=cfg.anti_step_warp,
+                    warp_alpha_min=cfg.warp_alpha_min,
+                    warp_alpha_max=cfg.warp_alpha_max,
+                    stage_uniform=cfg.stage_uniform_sampling,
+                    feat_noise_std=0.0,
+                )
+                x = torch.from_numpy(Xn).to(head_dev)
+                x = x + torch.randn_like(x) * 0.03
+                y = torch.from_numpy(Yn).to(head_dev)
+                t_c = torch.from_numpy(Tn).to(head_dev)
+                t_el = torch.from_numpy(ten).to(head_dev)
+
+                opt.zero_grad(set_to_none=True)
+                out = model(x, temp_c=t_c, t_elapsed=t_el)
+                loss_seq = F.smooth_l1_loss(out["stage_seq"], y, beta=0.5)
+                if cfg.aux_frame_loss_weight > 0.0 and cfg.head_type != "single_frame_mlp":
+                    loss_frame = F.smooth_l1_loss(out["stage_frame_aux"], y, beta=0.5)
+                    loss = loss_seq + cfg.aux_frame_loss_weight * loss_frame
+                else:
+                    loss = loss_seq
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 3.0)
+                opt.step()
+            sched.step()
+            ep_ms.append((time.perf_counter() - t0) * 1000.0)
+
+            model.eval()
+            errs = []
+            with torch.inference_mode():
+                for e in va_embs:
+                    x_v = torch.from_numpy(e["feat_in"][None, :, :]).to(head_dev)
+                    t_v = torch.full((1, e["L"]), float(e["temp_c"]), dtype=torch.float32, device=head_dev)
+                    te_v = torch.from_numpy(e["t_elapsed"][None, :]).to(head_dev)
+                    p = model(x_v, temp_c=t_v, t_elapsed=te_v)["stage_seq"].squeeze(0).cpu().numpy()
+                    s_t = e["hpf_init"] + train_rate_map[e["temp_c"]] * e["t_elapsed"]
+                    m = e["t_hpf"] >= 2.0
+                    errs.append(np.abs(p[m] - s_t[m]))
+            vmae = float(np.concatenate(errs).mean())
+            if vmae < best_val:
+                best_val = vmae
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+        if best_state is not None:
+            model.load_state_dict(best_state)
+        model.eval()
+        models.append(model)
+        stats_list.append({
+            "seed": seed,
+            "head_device": str(head_dev),
+            "best_internal_val_mae_h": round(best_val, 4),
+            "avg_epoch_ms": round(float(np.mean(ep_ms)), 2),
+        })
+
+    return models, stats_list
+
+
+def run_single_fold(
+    cache: MedakaMultimodalCache,
+    test_temp: float,
+    cfg: ExperimentConfig,
+    out_dir: Path,
+    device: torch.device,
+    teacher_fold_dir: Optional[Path] = None,
+    force: bool = False,
+) -> dict:
+    """Execute one complete LOTO fold and persist checkpoints + fold_result.json."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result_path = out_dir / "fold_result.json"
+    if result_path.exists() and not force:
+        print(f"[RESUME] Skipping completed fold {out_dir} (found fold_result.json)", flush=True)
+        return json.loads(result_path.read_text())
+
+    t_fold0 = time.perf_counter()
+    train_tracks, val_tracks, test_tracks = cache.split_loto(
+        test_temp=test_temp, val_frac=cfg.val_frac, seed=cfg.seed
+    )
+    train_temps = sorted({tr.temp_c for tr in train_tracks})
+
+    print(
+        f"\n=== [{cfg.exp_name}] Holdout {test_temp:.1f}C | "
+        f"Train temps={train_temps} ({len(train_tracks)} tr / {len(val_tracks)} va) | "
+        f"Test={len(test_tracks)} embryos | Device={device} ===",
+        flush=True,
+    )
+
+    # 1. Obtain training-temperature rates (strictly train_temps ONLY!)
+    train_rate_map, self_cal_init_info = _get_train_rate_map(
+        train_temps=train_temps,
+        rate_source=cfg.rate_source,
+        cache=cache,
+        train_tracks=train_tracks,
+        device=device,
+        cfg=cfg,
+    )
+
+    # 2. Stage A: Train backbone (or distill from teacher)
+    teacher_ckpt = (teacher_fold_dir / "backbone_best.pt") if teacher_fold_dir is not None else None
+    backbone, pre, cnn_stats = train_backbone_stage(
+        cache=cache,
+        train_tracks=train_tracks,
+        val_tracks=val_tracks,
+        train_rate_map=train_rate_map,
+        cfg=cfg,
+        device=device,
+        teacher_ckpt_path=teacher_ckpt,
+    )
+    torch.save(
+        {
+            "arch": cfg.backbone,
+            "teacher_source": cfg.teacher_source,
+            "feat_dim": backbone.feat_dim,
+            "use_zscore": cfg.use_zscore,
+            "use_early_sub": cfg.use_early_sub,
+            "early_hpf_cutoff": cfg.early_hpf_cutoff,
+            "early_min_frames": cfg.early_min_frames,
+            "test_temp": test_temp,
+            "state_dict": {k: v.cpu() for k, v in backbone.state_dict().items()},
+        },
+        out_dir / "backbone_best.pt",
+    )
+
+    # 3. Stage B: Extract features & strictly causal pre-LN early-baseline delta_f
+    tr_embs = extract_track_features(cache, train_tracks, backbone, pre, device, cfg)
+    va_embs = extract_track_features(cache, val_tracks, backbone, pre, device, cfg)
+    te_embs = extract_track_features(cache, test_tracks, backbone, pre, device, cfg)
+
+    # Also compute training-fold self-calibrated rate comparison on trained features (audit vs literature!)
+    anchor_t = 26.0 if 26.0 in train_temps else min(train_temps, key=lambda x: abs(x - 26.0))
+    anchor_ref_rate = float(train_rate_map[anchor_t])
+    self_cal_rates, self_cal_audit = estimate_self_calibrated_rates(
+        tr_embs, anchor_temp=anchor_t, anchor_rate=anchor_ref_rate
+    )
+    self_cal_audit["literature_train_rates"] = {str(int(t)): round(SPECIES_RATES_26C[t], 4) for t in train_temps}
+
+    # Fit all 4 environmental-thermal branches STRICTLY on train_temps
+    thermal_branches = fit_all_thermal_branches(train_temps, train_rate_map)
+    primary_branch = thermal_branches[cfg.thermal_branch]
+
+    # Log unseen test_temp rate extrapolation vs literature ground-truth
+    rate_audit = {
+        "test_temp_c": test_temp,
+        "true_literature_rate": round(float(SPECIES_RATES_26C[test_temp]), 5),
+        "predicted_rates": {
+            bname: round(float(br.predict_rate(test_temp)), 5) for bname, br in thermal_branches.items()
+        },
+        "branch_params": {bname: br.to_dict() for bname, br in thermal_branches.items()},
+        "self_calibrated_audit": self_cal_audit,
+    }
+    print(
+        f"  [THERMAL EXTRAP {test_temp:.1f}C] true={rate_audit['true_literature_rate']:.4f} | "
+        f"Sharpe-Schoolfield={rate_audit['predicted_rates']['sharpe_schoolfield']:.4f} | "
+        f"EAT-Linear={rate_audit['predicted_rates']['eat_linear']:.4f} | "
+        f"MLP-Spline={rate_audit['predicted_rates']['mlp_spline']:.4f}",
+        flush=True,
+    )
+
+    # 4. Stage C: Train temporal head ensemble
+    head_models, head_stats = train_temporal_heads_stage(
+        tr_embs=tr_embs,
+        va_embs=va_embs,
+        train_rate_map=train_rate_map,
+        cfg=cfg,
+        device=device,
+    )
+    head_dev = next(head_models[0].parameters()).device
+
+    # Save first-seed head & ensemble checkpoint for K230 ONNX export
+    torch.save(
+        {
+            "head_type": cfg.head_type,
+            "feat_dim": backbone.feat_dim,
+            "proj_dim": cfg.head_proj_dim,
+            "hidden_dim": cfg.head_hidden_dim,
+            "dropout": cfg.head_dropout,
+            "seeds": cfg.head_seeds,
+            "state_dicts": [{k: v.cpu() for k, v in m.state_dict().items()} for m in head_models],
+            "best_seed_idx": int(np.argmin([s["best_internal_val_mae_h"] for s in head_stats])),
+        },
+        out_dir / "head_best.pt",
+    )
+
+    # 5. Fit heteroscedastic uncertainty sigma(T, s) on internal validation residuals (zero test leakage!)
+    va_res_all, va_s_all, va_t_all = [], [], []
+    for e in va_embs:
+        p_va, _, _ = predict_ensemble_sequence(head_models, e["feat_in"], e["temp_c"], e["t_elapsed"], head_dev)
+        s_env_va = primary_branch.predict_stage(e["temp_c"], e["t_elapsed"], e["hpf_init"])
+        m = e["t_hpf"] >= 2.0
+        va_res_all.append(p_va[m] - s_env_va[m])
+        va_s_all.append(s_env_va[m])
+        va_t_all.append(np.full(int(m.sum()), float(e["temp_c"]), dtype=np.float32))
+
+    uncertainty_model = UncertaintyBandModel(sigma_min=0.35).fit(
+        residuals=np.concatenate(va_res_all),
+        stages=np.concatenate(va_s_all),
+        temps=np.concatenate(va_t_all),
+    )
+
+    # 6. Fit Track-2 StagePrototypeBank strictly on training-fold normal embryos
+    tr_states_list, tr_stages_list = [], []
+    for e in tr_embs:
+        _, _, z_tr = predict_ensemble_sequence(head_models, e["feat_in"], e["temp_c"], e["t_elapsed"], head_dev)
+        s_tr = e["hpf_init"] + train_rate_map[e["temp_c"]] * e["t_elapsed"]
+        tr_states_list.append(z_tr)
+        tr_stages_list.append(s_tr)
+    proto_bank = StagePrototypeBank(
+        bin_width_h=cfg.proto_bin_width_h, max_stage_h=cfg.proto_max_stage_h
+    ).fit(tr_states_list, tr_stages_list)
+
+    # Save calibration bundle (used by export_k230_onnx.py for model_card.json!)
+    calibration_bundle = {
+        "test_temp_c": test_temp,
+        "primary_branch": cfg.thermal_branch,
+        "thermal_branches": rate_audit["branch_params"],
+        "uncertainty_band": uncertainty_model.to_dict(),
+        "track2_prototypes": proto_bank.to_dict(),
+    }
+    (out_dir / "thermal_calibration.json").write_text(json.dumps(calibration_bundle, indent=2))
+
+    # 7. Stage D: Evaluate on held-out unseen test temperature
+    te_preds, te_aux_preds, te_states = [], [], []
+    for e in te_embs:
+        p, pa, z = predict_ensemble_sequence(head_models, e["feat_in"], e["temp_c"], e["t_elapsed"], head_dev)
+        te_preds.append(p)
+        te_aux_preds.append(pa)
+        te_states.append(z)
+    te_cnn_direct = [e["cnn_pred"] for e in te_embs]
+
+    # Compute in-range stage cap = max developmental stage observed in training temperatures
+    max_train_stage = max(
+        float(tr.hpf_init + train_rate_map[tr.temp_c] * tr.t_elapsed_h[-1]) for tr in train_tracks
+    )
+    inrange_cap = round(max_train_stage, 2)
+
+    normal_eval_full = {}
+    normal_eval_inrange = {}
+    for bname, br in thermal_branches.items():
+        s_refs = [br.predict_stage(e["temp_c"], e["t_elapsed"], e["hpf_init"]) for e in te_embs]
+        normal_eval_full[bname] = eval_normal_residuals(
+            te_preds, te_embs, s_refs, uncertainty_model, proto_bank, te_states, max_s_env=999.0
+        )
+        normal_eval_inrange[bname] = eval_normal_residuals(
+            te_preds, te_embs, s_refs, uncertainty_model, proto_bank, te_states, max_s_env=inrange_cap
+        )
+
+    # Species-curve oracle reference (upper bound separating visual error from thermal extrap error)
+    s_oracle = [e["hpf_init"] + SPECIES_RATES_26C[e["temp_c"]] * e["t_elapsed"] for e in te_embs]
+    normal_eval_full["species_oracle_ref"] = eval_normal_residuals(
+        te_preds, te_embs, s_oracle, uncertainty_model, proto_bank, te_states, max_s_env=999.0
+    )
+    normal_eval_inrange["species_oracle_ref"] = eval_normal_residuals(
+        te_preds, te_embs, s_oracle, uncertainty_model, proto_bank, te_states, max_s_env=inrange_cap
+    )
+    normal_eval_full["cnn_direct_vs_primary"] = eval_normal_residuals(
+        te_cnn_direct,
+        te_embs,
+        [primary_branch.predict_stage(e["temp_c"], e["t_elapsed"], e["hpf_init"]) for e in te_embs],
+        uncertainty_model,
+        max_s_env=999.0,
+    )
+    normal_eval_full["aux_frame_head_vs_primary"] = eval_normal_residuals(
+        te_aux_preds,
+        te_embs,
+        [primary_branch.predict_stage(e["temp_c"], e["t_elapsed"], e["hpf_init"]) for e in te_embs],
+        uncertainty_model,
+        max_s_env=999.0,
+    )
+
+    p_m = normal_eval_full[cfg.thermal_branch]
+    nt_m = normal_eval_full["no_temp"]
+    eat_m = normal_eval_full["eat_linear"]
+    print(
+        f"  [NORMAL {test_temp:.1f}C] "
+        f"{cfg.thermal_branch}: MAE={p_m['mae_h']:.2f}h (bias={p_m['signed_bias_h']:+.2f}h, FAR>2h={p_m['frame_far_gt_2_0h_pct']:.1f}%) | "
+        f"EAT: MAE={eat_m['mae_h']:.2f}h | NoTemp: MAE={nt_m['mae_h']:.2f}h",
+        flush=True,
+    )
+
+    # 8. Full 10-scenario anomaly stress-test suite
+    stress_results = evaluate_anomaly_stress_suite(
+        models=head_models,
+        test_embs=te_embs,
+        thermal_branches=thermal_branches,
+        primary_branch_name=cfg.thermal_branch,
+        uncertainty_model=uncertainty_model,
+        proto_bank=proto_bank,
+        device=head_dev,
+        max_s_env=inrange_cap if test_temp >= 31.0 else 999.0,
+        seed=cfg.seed,
+    )
+    for atype in ("arrest_6h", "delay_0.5x", "temp_mismatch_plus4", "morph_perturb_track2"):
+        r_p = stress_results[atype][cfg.thermal_branch]
+        print(
+            f"  [STRESS {test_temp:.1f}C | {atype}] "
+            f"rawAUC={r_p.get('frame_auc_raw')} embAUC={r_p.get('embryo_auc_raw')} "
+            f"zAUC={r_p.get('frame_auc_z_tempo')} protoAUC={r_p.get('frame_auc_proto_track2')} "
+            f"dualAUC={r_p.get('frame_auc_dual_track')} delay@5%FPR={r_p.get('mean_delay_at_5pct_fpr_h')}h",
+            flush=True,
+        )
+
+    fold_result = {
+        "exp_name": cfg.exp_name,
+        "test_temp_c": test_temp,
+        "train_temps_c": train_temps,
+        "n_train_embryos": len(train_tracks),
+        "n_val_embryos": len(val_tracks),
+        "n_test_embryos": len(test_tracks),
+        "inrange_stage_cap_hpf": inrange_cap,
+        "config": cfg.to_dict(),
+        "thermal_audit": rate_audit,
+        "uncertainty_band": uncertainty_model.to_dict(),
+        "track2_prototype_summary": {
+            "num_bins": proto_bank.num_bins,
+            "valid_bins": int(proto_bank.valid_bins.sum()),
+            "global_p95_cos_dist": round(proto_bank.global_p95, 5),
+        },
+        "cnn_stats": cnn_stats,
+        "head_stats": head_stats,
+        "normal_eval_full": normal_eval_full,
+        "normal_eval_inrange": normal_eval_inrange,
+        "anomaly_stress_suite": stress_results,
+        "fold_wall_s": round(time.perf_counter() - t_fold0, 2),
+    }
+
+    bad_vals = check_finite_nested(fold_result)
+    if bad_vals:
+        raise RuntimeError(f"Non-finite values detected in fold result: {bad_vals[:10]}")
+
+    result_path.write_text(json.dumps(fold_result, indent=2, ensure_ascii=False))
+    print(f"  [SAVED] {result_path} ({fold_result['fold_wall_s']}s)", flush=True)
+
+    # Free GPU/MPS memory cleanly
+    del backbone, pre, head_models
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "mps":
+        torch.mps.empty_cache()
+
+    return fold_result
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Train and evaluate one LOTO fold.")
+    p.add_argument("--cache-dir", required=True, type=Path)
+    p.add_argument("--out-dir", required=True, type=Path)
+    p.add_argument("--preset", default="ours_nonlinear_temp", choices=sorted(get_ablation_presets().keys()))
+    p.add_argument("--test-temp", required=True, type=float)
+    p.add_argument("--device", default="auto")
+    p.add_argument("--teacher-fold-dir", type=Path, default=None)
+    p.add_argument("--preload-ram", action="store_true")
+    p.add_argument("--force", action="store_true")
+    # Optional quick overrides (useful for smoke tests or tuning)
+    p.add_argument("--cnn-epochs", type=int, default=None)
+    p.add_argument("--cnn-steps", type=int, default=None)
+    p.add_argument("--cnn-bs", type=int, default=None)
+    p.add_argument("--head-epochs", type=int, default=None)
+    p.add_argument("--head-steps", type=int, default=None)
+    p.add_argument("--head-seeds", type=int, nargs="+", default=None)
+    p.add_argument("--unfreeze-from", type=int, default=None)
+    p.add_argument("--teacher-source", type=str, default=None)
+    p.add_argument("--no-bf16", action="store_true")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    cfg = get_ablation_presets()[args.preset]
+    if args.cnn_epochs is not None:
+        cfg.cnn_epochs = args.cnn_epochs
+    if args.cnn_steps is not None:
+        cfg.cnn_steps_per_epoch = args.cnn_steps
+    if args.cnn_bs is not None:
+        cfg.cnn_batch_size = args.cnn_bs
+    if args.head_epochs is not None:
+        cfg.head_epochs = args.head_epochs
+    if args.head_steps is not None:
+        cfg.head_steps_per_epoch = args.head_steps
+    if args.head_seeds is not None:
+        cfg.head_seeds = args.head_seeds
+    if args.unfreeze_from is not None:
+        cfg.unfreeze_from = args.unfreeze_from
+    if args.teacher_source is not None:
+        cfg.teacher_source = args.teacher_source
+    if args.no_bf16:
+        cfg.use_bf16 = False
+
+    device = select_device(args.device)
+    cache = MedakaMultimodalCache(args.cache_dir, preload_ram=args.preload_ram)
+    run_single_fold(
+        cache=cache,
+        test_temp=args.test_temp,
+        cfg=cfg,
+        out_dir=args.out_dir,
+        device=device,
+        teacher_fold_dir=args.teacher_fold_dir,
+        force=args.force,
+    )
+
+
+if __name__ == "__main__":
+    main()
