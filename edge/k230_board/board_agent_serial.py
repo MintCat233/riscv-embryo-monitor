@@ -75,6 +75,9 @@ def main():
                     cmd["model_id"],
                     {
                         "frame_paths": paths,
+                        "frame_times_s": cmd.get("frame_times_s"),
+                        "early_paths": ["{}/_ser_frame_{}.png".format(DEMO_DIR, n_f+i)
+                                        for i in range(int(cmd.get("num_early", 0)))],
                         "frame_keys": cmd.get("frame_keys"),
                         "current_time_days": cmd["current_time_days"],
                         "temp_c": cmd.get("temp_c", 28.0),

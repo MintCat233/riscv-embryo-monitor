@@ -46,12 +46,18 @@ def extract_backbone_features(model, pixels_path, n, batch_size=512):
     return feats
 
 
-def apply_well_early_sub(feats, rows, lo_min=10, lo_max=40):
-    """Strictly causal well-level early optical baseline subtraction: Delta_f_t = f_t - mean(f_well, LO10..LO40)."""
+def apply_well_early_sub(feats, rows, lo_min=10, lo_max=40, allowed_wells=None):
+    """
+    Strictly causal well-level early optical baseline subtraction: Delta_f_t = f_t - mean(f_well, LO10..LO40).
+    When `allowed_wells` is provided, only rows belonging to `allowed_wells` are used to compute `well_ref`
+    so inner_train / inner_val / test_dates NEVER share or mix well baseline statistics.
+    """
     by_well = defaultdict(list)
     by_well_all = defaultdict(list)
     for idx, r in enumerate(rows):
         wk = f"{r['experiment']}/{r['well']}"
+        if allowed_wells is not None and wk not in allowed_wells:
+            continue
         fi = int(r["frame_index"])
         by_well_all[wk].append((fi, idx))
         if lo_min <= fi <= lo_max:
@@ -63,10 +69,11 @@ def apply_well_early_sub(feats, rows, lo_min=10, lo_max=40):
             all_items.sort()
             idxs = [x[1] for x in all_items[:20]]
         well_ref[wk] = feats[idxs].mean(axis=0, dtype=np.float64).astype(np.float32)
-    out = np.empty_like(feats)
+    out = np.zeros_like(feats)
     for idx, r in enumerate(rows):
         wk = f"{r['experiment']}/{r['well']}"
-        out[idx] = feats[idx] - well_ref[wk]
+        if wk in well_ref:
+            out[idx] = feats[idx] - well_ref[wk]
     return out, well_ref
 
 
@@ -159,13 +166,54 @@ def eval_streaming_seqs(model, feats_t, seqs, filter_keys, temperature=1.0):
     return grouped_metrics(ys, ps, trks), np.array(ys), np.array(ps), np.array(lgs), trks, exps, fis_out
 
 
-def train_streaming_head(feats_tr_t, train_rows, train_dates, val_dates, val_keys, probe_keys,
-                         use_ln=True, anti_lambda=0.5, epochs=25, seed=20261202):
+def train_streaming_head(feats_tr_t, train_rows, train_dates, eval_dates, eval_keys, probe_keys,
+                         use_ln=True, anti_lambda=0.5, epochs=25, seed=20261202,
+                         selection_mode="val_dates", train_keys=None,
+                         inner_train_track_ids=None, inner_val_track_ids=None):
+    """
+    Train Causal LayerNorm-StreamingGRU head.
+      - selection_mode='shared_internal_val': Strictly leak-free LODO mode. Reuses the EXACT SAME
+        `inner_train_track_ids` and `inner_val_track_ids` saved inside the backbone checkpoint
+        (NEVER re-splits independently, guaranteeing zero backbone-to-head validation leakage!).
+        Selects `best_state` and fits `T_cal` strictly on `inner_val_track_ids`, and evaluates
+        `eval_dates` (the held-out fold) ONCE at the end.
+      - selection_mode='last': Fixed-schedule training on 100% of `train_dates` without per-epoch
+        validation; uses final-epoch weights (`T_cal=1.0`) and evaluates `eval_dates` ONCE at the end.
+      - selection_mode='val_dates': Used ONLY in the non-LODO pipeline where `eval_dates` (210531) is
+        a dev-val split disjoint from the external 17,029-window official test set.
+    """
     set_seed(seed)
     D = feats_tr_t.shape[1]
-    tr_seqs = make_track_seqs(train_rows, set(train_dates))
-    va_seqs = make_track_seqs(train_rows, set(val_dates))
+    all_tr_seqs = make_track_seqs(train_rows, set(train_dates))
+    outer_va_seqs = make_track_seqs(train_rows, set(eval_dates))
     pr_seqs = make_track_seqs(train_rows, {"210423"})
+
+    outer_va_tids = {s[0] for s in outer_va_seqs}
+    if selection_mode == "shared_internal_val":
+        if train_keys is None or inner_train_track_ids is None or inner_val_track_ids is None:
+            raise ValueError(
+                "shared_internal_val requires train_keys, inner_train_track_ids, and inner_val_track_ids "
+                "loaded directly from the backbone checkpoint to guarantee identical train/val splits."
+            )
+        inner_tr_set = set(inner_train_track_ids)
+        inner_va_set = set(inner_val_track_ids)
+        if not inner_tr_set.isdisjoint(inner_va_set):
+            raise ValueError("Data leakage: inner_train_track_ids overlaps inner_val_track_ids!")
+        if not inner_tr_set.isdisjoint(outer_va_tids) or not inner_va_set.isdisjoint(outer_va_tids):
+            raise ValueError("Data leakage: internal split overlaps held-out eval_dates!")
+        tr_seqs = [s for s in all_tr_seqs if s[0] in inner_tr_set]
+        select_seqs = [s for s in all_tr_seqs if s[0] in inner_va_set]
+        if not tr_seqs or not select_seqs:
+            raise ValueError(f"Empty shared split: tr_seqs={len(tr_seqs)}, select_seqs={len(select_seqs)}")
+        select_keys = {k for k in train_keys if k[0] in inner_va_set}
+    elif selection_mode == "last":
+        tr_seqs = all_tr_seqs
+        select_seqs, select_keys = None, None
+    elif selection_mode == "val_dates":
+        tr_seqs = all_tr_seqs
+        select_seqs, select_keys = outer_va_seqs, eval_keys
+    else:
+        raise ValueError(f"Unknown selection_mode: {selection_mode}")
 
     model = StreamingLNGRU(D, hidden_dim=64, use_ln=use_ln, dropout=0.3).to(DEVICE)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-3)
@@ -205,16 +253,29 @@ def train_streaming_head(feats_tr_t, train_rows, train_dates, val_dates, val_key
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             opt.step()
         sched.step()
-        mv, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, va_seqs, val_keys)
-        f1 = mv["track_balanced"]["macro_f1"]
-        if f1 > best_f1:
-            best_f1 = f1
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
+        # Model selection strictly on select_seqs (NEVER touches held-out fold in shared_internal_val/last modes!)
+        if select_seqs is not None:
+            m_sel, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, select_seqs, select_keys)
+            f1 = m_sel["track_balanced"]["macro_f1"]
+            if f1 > best_f1:
+                best_f1 = f1
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    if best_state is None:
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.load_state_dict(best_state)
-    mv, vy, vp, vl, _, _, _ = eval_streaming_seqs(model, feats_tr_t, va_seqs, val_keys)
-    T_cal = fit_temperature(vl, vy)
-    mv_cal, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, va_seqs, val_keys, temperature=T_cal)
+
+    # Fit temperature strictly on select_seqs (never on held-out test fold!)
+    if select_seqs is not None:
+        _, sy, _, sl, _, _, _ = eval_streaming_seqs(model, feats_tr_t, select_seqs, select_keys)
+        T_cal = fit_temperature(sl, sy)
+    else:
+        T_cal = 1.0
+
+    # One-shot evaluation on outer_va_seqs (held-out fold in LODO, or dev-val in non-LODO)
+    mv, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, outer_va_seqs, eval_keys)
+    mv_cal, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, outer_va_seqs, eval_keys, temperature=T_cal)
     mp, _, pp, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, pr_seqs, probe_keys, temperature=T_cal)
     return model, best_state, T_cal, mv, mv_cal, float((pp >= 0.5).mean()) * 100.0
 
@@ -478,35 +539,73 @@ def main():
             "window4_ln_gru": w4_res,
         }
 
-    # --- TRUE END-TO-END 3-FOLD LODO EVALUATION (MobileNetV2 V2) ---
-    for fold_name, tr_ds, va_ds, ckpt_p in [
-        ("fold_val_210519", ["210529", "210531"], ["210519"], Path(__file__).resolve().parents[2] / "runs/phase_e/lodo_val_210519/best.pt"),
-        ("fold_val_210529", ["210519", "210531"], ["210529"], Path(__file__).resolve().parents[2] / "runs/phase_e/lodo_val_210529/best.pt"),
-        ("fold_val_210531", ["210519", "210529"], ["210531"], Path(__file__).resolve().parents[2] / "runs/phase_d/v2_mobilenet_zscore/best.pt"),
+    # --- STRICTLY LEAK-FREE END-TO-END 3-FOLD LODO EVALUATION (MobileNetV2 V2) ---
+    # Each fold loads the EXACT SAME inner_train_track_ids / inner_val_track_ids saved inside its
+    # backbone checkpoint (zero backbone-to-head validation leakage!) and evaluates the held-out
+    # test date ONCE at the end.
+    for fold_name, tr_ds, ho_ds, ckpt_p in [
+        ("fold_holdout_210519", ["210529", "210531"], ["210519"], Path(__file__).resolve().parents[2] / "runs/phase_e/lodo_holdout_210519/best.pt"),
+        ("fold_holdout_210529", ["210519", "210531"], ["210529"], Path(__file__).resolve().parents[2] / "runs/phase_e/lodo_holdout_210529/best.pt"),
+        ("fold_holdout_210531", ["210519", "210529"], ["210531"], Path(__file__).resolve().parents[2] / "runs/phase_e/lodo_holdout_210531/best.pt"),
     ]:
         cp = Path(ckpt_p)
         if not cp.exists():
+            print(f"SKIP missing leak-free LODO backbone {fold_name}: {cp}", flush=True)
             continue
-        print(f"\n=== TRUE END-TO-END LODO: {fold_name} (val={va_ds}) ===", flush=True)
+        print(f"\n=== STRICT LEAK-FREE END-TO-END LODO: {fold_name} (train={tr_ds} -> test={ho_ds}) ===", flush=True)
         ckpt = torch.load(cp, map_location=DEVICE, weights_only=False)
+        split_meta = ckpt.get("split_tracks")
+        if split_meta is None or split_meta.get("split_unit") != "well":
+            raise RuntimeError(
+                f"Checkpoint {cp} is missing well-level 'split_tracks' metadata (split_unit='well'). "
+                "Retrain backbone with updated train_v2.py so backbone and streaming head share the exact "
+                "same well-level split and zero wells are mixed across inner_train / inner_val / test_dates."
+            )
+        head_sel_mode = "last" if split_meta.get("selection_mode") == "last" else "shared_internal_val"
+        inner_tr_wells = set(split_meta.get("inner_train_wells", []))
+        inner_va_wells = set(split_meta.get("inner_val_wells", []))
+        ho_wells = {f"{r['experiment']}/{r['well']}" for r in train_rows if r["experiment"].split("_", 1)[0] in set(ho_ds)}
+        probe_wells = {f"{r['experiment']}/{r['well']}" for r in train_rows if r["experiment"].split("_", 1)[0] == "210423"}
+        if not inner_tr_wells.isdisjoint(inner_va_wells):
+            raise ValueError("Data leakage: inner_train_wells overlaps inner_val_wells!")
+        if not inner_tr_wells.isdisjoint(ho_wells) or not inner_va_wells.isdisjoint(ho_wells):
+            raise ValueError("Data leakage: internal wells overlap held-out test_dates wells!")
+
         model = DecoupledEmbryoNetV2(arch="mobilenet_v2", input_mode="zscore").to(DEVICE)
         model.load_state_dict(ckpt["state_dict"])
         tr_feats = extract_backbone_features(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", len(train_rows))
-        tr_delta, _ = apply_well_early_sub(tr_feats, train_rows)
+
+        # Compute well early baselines STRICTLY separately per disjoint well split (zero cross-split mixing!)
+        tr_delta = np.zeros_like(tr_feats)
+        for split_well_set in (inner_tr_wells, inner_va_wells, ho_wells, probe_wells):
+            if not split_well_set:
+                continue
+            part_delta, _ = apply_well_early_sub(tr_feats, train_rows, allowed_wells=split_well_set)
+            mask = np.array([f"{r['experiment']}/{r['well']}" in split_well_set for r in train_rows], dtype=bool)
+            tr_delta[mask] = part_delta[mask]
         tr_delta_t = torch.from_numpy(tr_delta)
-        c_f = dict(cfg, train_dates=tr_ds, validation_dates=va_ds)
+        c_f = dict(cfg, train_dates=tr_ds, validation_dates=ho_ds)
         f_samples, _ = build_windows(train_rows, c_f)
-        f_val_keys = {(s["track_id"], s["frame_index"]) for s in f_samples if s["split"] == "validation"}
-        _, _, T_cal, mv, mv_cal, pr_rec = train_streaming_head(
-            tr_delta_t, train_rows, tr_ds, va_ds, f_val_keys, probe_keys,
+        f_train_keys = {(s["track_id"], s["frame_index"]) for s in f_samples if s["split"] == "train"}
+        f_holdout_keys = {(s["track_id"], s["frame_index"]) for s in f_samples if s["split"] == "validation"}
+        _, _, T_cal, m_ho, m_ho_cal, pr_rec = train_streaming_head(
+            tr_delta_t, train_rows, tr_ds, ho_ds, f_holdout_keys, probe_keys,
             use_ln=True, anti_lambda=0.5, epochs=25, seed=20261202,
+            selection_mode=head_sel_mode, train_keys=f_train_keys,
+            inner_train_track_ids=split_meta.get("inner_train_track_ids"),
+            inner_val_track_ids=split_meta.get("inner_val_track_ids"),
         )
         final_report["end_to_end_lodo"][fold_name] = {
-            "train_dates": tr_ds, "val_dates": va_ds,
-            "val_macro_f1": round(mv["track_balanced"]["macro_f1"] * 100.0, 4),
-            "val_normal_spec": round(mv["track_balanced"]["normal_specificity"] * 100.0, 4),
-            "val_nodal_rec": round(mv["track_balanced"]["nodal_recall"] * 100.0, 4),
-            "val_roc_auc": round((mv["track_balanced"]["roc_auc"] or 0.0) * 100.0, 4),
+            "train_dates": tr_ds, "test_dates": ho_ds,
+            "selection_mode": head_sel_mode,
+            "n_shared_inner_train_tracks": len(split_meta.get("inner_train_track_ids", [])),
+            "n_shared_inner_val_tracks": len(split_meta.get("inner_val_track_ids", [])),
+            "T_cal_from_shared_inner_val": round(T_cal, 4),
+            "test_macro_f1": round(m_ho_cal["track_balanced"]["macro_f1"] * 100.0, 4),
+            "test_normal_spec": round(m_ho_cal["track_balanced"]["normal_specificity"] * 100.0, 4),
+            "test_nodal_rec": round(m_ho_cal["track_balanced"]["nodal_recall"] * 100.0, 4),
+            "test_roc_auc": round((m_ho_cal["track_balanced"]["roc_auc"] or 0.0) * 100.0, 4),
+            "test_ece_cal": round(m_ho_cal["track_balanced"]["ece_10_bins"] * 100.0, 4),
             "probe_210423_dev": round(pr_rec, 2),
         }
         print("  ", final_report["end_to_end_lodo"][fold_name], flush=True)

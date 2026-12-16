@@ -33,14 +33,14 @@ const QUADRANTS: Array<{
 }> = [
   {
     key: "healthy",
-    title: "正常发育",
-    desc: "表型正常，节律正常",
+    title: "未触发报警",
+    desc: "两轨均未报警",
     tone: "green",
   },
   {
     key: "latent_morph_defect",
     title: "隐性形态异常",
-    desc: "轨道 A 检出 Nodal，节律正常",
+    desc: "轨道 A 检出 Nodal，轨道 B 未报警",
     tone: "amber",
   },
   {
@@ -52,7 +52,7 @@ const QUADRANTS: Array<{
   {
     key: "compound_high_risk",
     title: "复合高危异常",
-    desc: "Nodal 异常且发育滞后",
+    desc: "形态与节律均报警",
     tone: "danger",
   },
 ];
@@ -248,7 +248,9 @@ export function DualTrackPanel({
             </span>
           </div>
 
-          {result ? (
+          {result && result.diagnosis.morph_alert === null ? (
+            <div>缺少匹配的形态基线，本次仅评估节律。</div>
+          ) : result ? (
             <div className="space-y-2.5 text-[12px]">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[var(--muted)]">表型判定</span>
@@ -350,26 +352,18 @@ export function DualTrackPanel({
             </span>
           </div>
 
-          {result ? (
+          {result && result.diagnosis.tempo_alert === null ? (
+            <div>节律不可评估。{result.diagnosis.action}</div>
+          ) : result ? (
             (() => {
               const tb = result.track_b;
               const absZ = Math.abs(tb.z_score);
-              const tempoAlert = absZ > 2.0;
-              const tempoVerdict = !tempoAlert
-                ? {
-                    label: "发育节律正常",
-                    cls: "bg-[var(--green-soft)] text-[var(--green)]",
-                  }
-                : tb.residual_h < 0
-                  ? {
-                      label: "发育滞后 / 停育预警",
-                      cls: "bg-[var(--danger-soft)] text-[var(--danger)]",
-                    }
-                  : {
-                      label: "发育超前预警",
-                      cls: "bg-[var(--amber-soft)] text-[var(--amber)]",
-                    };
-              const morphAlert =
+              const tempoAlert = result.diagnosis.tempo_alert;
+              const tempoVerdict = tempoAlert
+                ? { label: "序列预警", cls: "bg-[var(--danger-soft)] text-[var(--danger)]" }
+                : { label: tb.eligible_frames < 3 ? "有效帧不足" : "本窗口未报警",
+                    cls: "bg-[var(--green-soft)] text-[var(--green)]" };
+              const morphAlert = tb.proto_cos_dist != null && tb.proto_p95 != null &&
                 tb.proto_p95 > 0 && tb.proto_cos_dist > tb.proto_p95;
 
               return (
@@ -395,7 +389,7 @@ export function DualTrackPanel({
                         水温预期 s_env
                       </div>
                       <div className="mt-0.5 font-mono text-[14px] font-semibold tabular-nums text-[var(--green)]">
-                        {tb.s_env_sharpe_h.toFixed(2)} h
+                        {(tb.stage_env_h ?? tb.s_env_sharpe_h).toFixed(2)} h
                       </div>
                     </div>
                   </div>
@@ -417,11 +411,12 @@ export function DualTrackPanel({
                     <div className="mt-1 flex items-center justify-between gap-2 text-[var(--muted)] tabular-nums">
                       <span>容差 ±{tb.sigma_h.toFixed(2)} h</span>
                       <span className="font-mono text-[var(--ink)]">
-                        {absZ.toFixed(2)}σ（阈值 2.0σ）
+                        {absZ.toFixed(2)}σ（末帧）
                       </span>
                     </div>
                   </div>
 
+                  {tb.prototype_enabled && tb.proto_cos_dist != null && tb.proto_p95 != null ? (
                   <div className="flex items-center justify-between gap-2 rounded-[6px] border-[0.5px] border-[var(--line)] bg-white px-2.5 py-2">
                     <span className="text-[var(--muted)]">形态偏离</span>
                     <span className="flex items-center gap-2">
@@ -432,16 +427,16 @@ export function DualTrackPanel({
                             : "bg-[var(--green-soft)] text-[var(--green)]"
                         }`}
                       >
-                        {morphAlert ? "偏离预警" : "正常"}
+                        {morphAlert ? "末帧越界" : "末帧未越界"}
                       </span>
                       <span className="font-mono tabular-nums text-[var(--muted)]">
                         {tb.proto_cos_dist.toFixed(3)} / {tb.proto_p95.toFixed(3)}
                       </span>
                     </span>
-                  </div>
+                  </div> ) : <div>仅筛查节律，未评估阶段原型</div>}
 
                   <div className="flex items-center justify-between gap-2 tabular-nums text-[var(--muted)]">
-                    <span>倍速 {tb.rate_sharpe.toFixed(2)}×</span>
+                    <span>倍速 {(tb.reference_rate ?? tb.rate_sharpe).toFixed(2)}×</span>
                     <span>线性参考 {tb.s_env_eat_h.toFixed(1)} h</span>
                     <span>培养 {tb.t_elapsed_h.toFixed(1)} h</span>
                   </div>

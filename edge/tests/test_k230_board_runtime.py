@@ -285,6 +285,52 @@ class DecoupledK230RuntimeTest(unittest.TestCase):
             delattr(gc, "mem_free")
         self.tmp.cleanup()
 
+    def test_alarm_counts_frames_not_calls_and_rejects_replays(self):
+        mgr = self.model_manager.ModelManager(str(self.demo_dir), log_fn=lambda _: None)
+        name = "multimodal_mobilenet_v2_distilled"
+        mgr.switch(name)
+        b = mgr.active_runner
+        b._sigma_at = lambda temp, stage: 1.
+        b._sharpe_rate = lambda temp: 1.
+        def run(times, offsets, **opts):
+            values = iter(1 + t/3600 + x for t, x in zip(times, offsets))
+            b._step_head = lambda delta, h: (0., next(values), None, h)
+            return b.infer(dict(frame_paths=self.frames[:len(times)], frame_times_s=times,
+                                track_id="Nodal/210423_Nodal_40_20_10_5uM/A001/1", **opts))
+        batch = run([3600,7200,10800,14400], [2.25]*3+[0.])
+        mm = batch["multimodal"]
+        self.assertEqual(mm["first_alarm_index"], 2)
+        self.assertEqual(mm["max_consec_exceed_dual"], 0)
+        self.assertEqual(mm["consec_exceed_raw"], 0)
+        self.assertGreater(batch["logits"][1], batch["logits"][0])
+        self.assertFalse(run([3600], [2.25])["multimodal"]["alert_triggered"])
+        with self.assertRaises(ValueError):
+            run([3600], [2.25])
+        self.assertFalse(run([7200], [2.25])["multimodal"]["alert_triggered"])
+        self.assertTrue(run([10800], [2.25])["multimodal"]["alert_triggered"])
+        self.assertFalse(run([3600], [2.25], reset_state=True)["multimodal"]["alert_triggered"])
+        with self.assertRaises(ValueError):
+            run([7200,7200], [3.,3.])
+        with self.assertRaises(ValueError):
+            b.infer(dict(frame_paths=self.frames, frame_times_s=[3600,7200,10800,14400],
+                         track_id="unknown"))
+
+    def test_time_metadata_and_warmup(self):
+        mgr = self.model_manager.ModelManager(str(self.demo_dir), log_fn=lambda _: None)
+        mgr.switch("v2_mobilenet_distilled")
+        meta = [[0,3,1],[1,2,1],[1,1,1],[1,0,1]]
+        self.assertEqual(mgr.active_runner._compute_dt_list(4, {"metadata":meta}), [0,1,1,1])
+        mgr.switch("multimodal_mobilenet_v2_distilled")
+        b = mgr.active_runner
+        self.assertAlmostEqual(b._sigma_at(21, 2), b._sigma_at(31, 2))
+        req = dict(frame_paths=self.frames, metadata=meta, current_time_days=3/24,
+                   track_id="Nodal/210423_Nodal_40_20_10_5uM/A001/1")
+        req["metadata"] = [[0,2.5,1],[.5,2,1],[1,1,1],[1,0,1]]
+        self.assertEqual(b.infer(req)["multimodal"]["eligible_frames"], 3)
+        req["metadata"] = None
+        with self.assertRaises(ValueError):
+            b.infer(req)
+
     def test_scan_hot_switch_and_all_three_runners_independently(self):
         mgr = self.model_manager.ModelManager(str(self.demo_dir), log_fn=lambda _: None)
         self.assertEqual(set(mgr.specs.keys()), {"single", "gru_dt", "v2_mobilenet_distilled", "multimodal_mobilenet_v2_distilled"})
@@ -351,13 +397,14 @@ class DecoupledK230RuntimeTest(unittest.TestCase):
             "frame_paths": self.frames,
             "frame_keys": self.frames,
             "current_time_days": 0.95,
+            "frame_times_s": [3600, 7200, 10800, 14400],
             "track_id": "Nodal/210423_Nodal_40_20_10_5uM/A001/1",
             "temp_c": 28.0,
         })
         self.assertEqual(r_mm["runner"], "multimodal_stage")
         self.assertIn("multimodal", r_mm)
-        self.assertAlmostEqual(r_mm["multimodal"]["proto_cos_dist"], 0.0, places=4)
-        self.assertGreater(r_mm["multimodal"]["stage_vis_h"], 16.0)
+        self.assertIsNone(r_mm["multimodal"]["proto_cos_dist"])
+        self.assertEqual(r_mm["multimodal"]["stage_vis_h"], 14.0)
 
         # 7) Exported metadata matches WebUI board registration contract
         webui_list = mgr.export_for_webui()

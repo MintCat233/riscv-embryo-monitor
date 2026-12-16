@@ -197,23 +197,16 @@ export function ResultsPanel({
 
             if (itemIsMultimodal) {
               const absZ = mm ? Math.abs(mm.z_score) : null;
-              const tempoAlert = mm
-                ? (absZ ?? 0) > 2.0
-                : item.predicted_class === "NODAL";
-              const verdictTitle = !tempoAlert
-                ? "发育节律正常"
-                : mm && mm.residual_h > 0
-                  ? "发育超前预警"
-                  : mm
-                    ? "发育滞后 / 停育预警"
-                    : "发育节律异常";
+              const tempoAlert = mm?.alert_triggered ?? (item.predicted_class === "NODAL");
+              const verdictTitle = tempoAlert ? "序列预警" :
+                (mm?.eligible_frames ?? 3) < 3 ? "有效帧不足" : "本窗口未报警";
               const verdictColor = !tempoAlert
                 ? "text-[var(--green)]"
                 : mm && mm.residual_h > 0
                   ? "text-[var(--amber)]"
                   : "text-[var(--danger)]";
               const hasProto =
-                mm?.proto_cos_dist !== undefined && mm?.proto_cos_dist !== null;
+                mm?.prototype_enabled && mm?.proto_cos_dist !== undefined && mm?.proto_cos_dist !== null;
               const morphAlert =
                 hasProto &&
                 mm?.proto_p95 !== undefined &&
@@ -286,11 +279,12 @@ export function ResultsPanel({
                             容差 ±{mm.sigma_h.toFixed(2)} h
                           </span>
                           <span className="font-mono tabular-nums text-[var(--ink)]">
-                            {(absZ ?? 0).toFixed(2)}σ（阈值 2.0σ）
+                            {(absZ ?? 0).toFixed(2)}σ（末帧）
                           </span>
                         </div>
                       </div>
 
+                      {!hasProto && <div>仅筛查节律，未评估阶段原型</div>}
                       {/* Morph Distance */}
                       {hasProto && (
                         <div className="flex items-center justify-between gap-2 rounded-[6px] border-[0.5px] border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-2">
@@ -303,7 +297,7 @@ export function ResultsPanel({
                                   : "bg-[var(--green-soft)] text-[var(--green)]"
                               }`}
                             >
-                              {morphAlert ? "偏离预警" : "正常"}
+                              {morphAlert ? "末帧越界" : "末帧未越界"}
                             </span>
                             <span className="font-mono tabular-nums text-[var(--muted)]">
                               {(mm.proto_cos_dist as number).toFixed(3)}
@@ -318,7 +312,7 @@ export function ResultsPanel({
                       <div className="flex items-center justify-between gap-2 text-[var(--muted)] tabular-nums">
                         <span>水温 {mm.temp_c.toFixed(1)}°C</span>
                         <span>培养 {mm.t_elapsed_h.toFixed(1)} h</span>
-                        <span>倍速 {mm.rate_sharpe.toFixed(2)}×</span>
+                        <span>倍速 {(mm.reference_rate ?? mm.rate_sharpe).toFixed(2)}×</span>
                       </div>
                     </div>
                   ) : (

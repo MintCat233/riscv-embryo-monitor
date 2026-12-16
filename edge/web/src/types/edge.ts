@@ -135,12 +135,16 @@ export interface MultimodalBoardPayload {
   temp_c: number;
   t_elapsed_h: number;
   rate_sharpe: number;
+  reference_rate?: number;
   stage_vis_h: number;
   stage_aux_h: number;
   stage_env_h: number;
   residual_h: number;
   sigma_h: number;
   z_score: number;
+  alert_triggered?: boolean;
+  prototype_enabled?: boolean;
+  eligible_frames?: number;
   proto_cos_dist?: number | null;
   proto_p95?: number | null;
 }
@@ -241,6 +245,7 @@ export interface DualTrackInfo {
 }
 
 export type DiagnosisQuadrant =
+  | "morph_only" | "tempo_only" | "insufficient"
   | "healthy"
   | "latent_morph_defect"
   | "tempo_or_thermal_alert"
@@ -275,6 +280,8 @@ export interface DualTrackAnalyzeResult {
     stage_vis_h: number;
     stage_aux_h: number;
     s_env_sharpe_h: number;
+    stage_env_h?: number;
+    reference_rate?: number;
     s_env_eat_h: number;
     s_env_notemp_h: number;
     rate_sharpe: number;
@@ -282,15 +289,17 @@ export interface DualTrackAnalyzeResult {
     residual_h: number;
     sigma_h: number;
     z_score: number;
-    proto_cos_dist: number;
-    proto_p95: number;
+    prototype_enabled: boolean;
+    eligible_frames: number;
+    proto_cos_dist: number | null;
+    proto_p95: number | null;
     matched_well_baseline: string | null;
     head_ms: number;
   };
   diagnosis: {
     quadrant: DiagnosisQuadrant;
-    morph_alert: boolean;
-    tempo_alert: boolean;
+    morph_alert: boolean | null;
+    tempo_alert: boolean | null;
     title: string;
     action: string;
   };

@@ -240,7 +240,8 @@ def main():
             current_req_id[0] = req_id
             try:
                 local_pngs = []
-                for idx, u in enumerate(task["frame_urls"]):
+                early = task.get("early_urls") or []
+                for idx, u in enumerate(task["frame_urls"] + early):
                     tmp_p = "{}/_tmp_frame_{}.png".format(DEMO_DIR, idx)
                     download_file(target_host[0], port, u, tmp_p)
                     local_pngs.append(tmp_p)
@@ -248,7 +249,9 @@ def main():
                 res = mgr.infer(
                     task["model_id"],
                     {
-                        "frame_paths": local_pngs,
+                        "frame_paths": local_pngs[:len(task["frame_urls"])],
+                        "early_paths": local_pngs[len(task["frame_urls"]):],
+                        "frame_times_s": task.get("frame_times_s"),
                         "frame_keys": task.get("frame_urls"),
                         "current_time_days": task["current_time_days"],
                         "temp_c": task.get("temp_c", 28.0),

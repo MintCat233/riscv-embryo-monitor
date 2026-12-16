@@ -24,8 +24,11 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from config import ALL_TEMPS, REP5_TEMPS, temp_to_tag
+import continuous_calibration as continuous
+from config import ALL_TEMPS, REP5_TEMPS, ExperimentConfig, temp_to_tag
 from export_k230_onnx import export_k230_bundle
+from train_fold import (ALERT_RULE_SPEC, EVAL_PROTOCOL_VERSION, build_protocol_signature,
+                        verify_existing_fold_result)
 
 ABLATION_EXPS: List[str] = [
     "no_zscore_no_aug",
@@ -42,8 +45,24 @@ def _run_job_subprocess(job: dict) -> dict:
     out_dir = Path(job["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     result_json = out_dir / "fold_result.json"
-    if result_json.exists() and not job.get("force", False):
-        return {"job_id": job["job_id"], "status": "skipped_resumed", "wall_s": 0.0, "out_dir": str(out_dir)}
+    if result_json.exists():
+        existing = json.loads(result_json.read_text(encoding="utf-8"))
+        ok_proto = (
+            existing.get("protocol_version") == EVAL_PROTOCOL_VERSION
+            and existing.get("exp_name") == job["preset"]
+            and abs(float(existing.get("test_temp_c", -999.0)) - float(job["test_temp"])) < 1e-4
+            and existing.get("alert_rule_spec") == ALERT_RULE_SPEC
+            and bool(existing.get("data_fingerprint"))
+            and bool(existing.get("protocol_fingerprint"))
+            and continuous.complete(existing)
+        )
+        if not ok_proto:
+            raise RuntimeError(
+                f"Job {job['job_id']} found historical/incompatible fold_result.json at {result_json} "
+                f"(existing protocol_version={existing.get('protocol_version')!r}, expected={EVAL_PROTOCOL_VERSION!r}). "
+                "Old-protocol results are NEVER skipped or overwritten. Please pass a NEW independent --out-dir."
+            )
+        # The child verifies the actual cache and complete training config before skipping.
 
     cmd = [
         sys.executable,
@@ -63,7 +82,7 @@ def _run_job_subprocess(job: dict) -> dict:
     if job.get("extra_args"):
         cmd.extend(job["extra_args"])
 
-    log_path = out_dir / "train.log"
+    log_path = out_dir / ("resume.log" if result_json.exists() else "train.log")
     t0 = time.perf_counter()
     with log_path.open("w", encoding="utf-8") as lf:
         proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, text=True)
@@ -74,7 +93,8 @@ def _run_job_subprocess(job: dict) -> dict:
             f"Job {job['job_id']} FAILED (rc={proc.returncode}, {wall_s}s). Tail of {log_path}:\n"
             + "\n".join(tail)
         )
-    return {"job_id": job["job_id"], "status": "done", "wall_s": wall_s, "out_dir": str(out_dir)}
+    status = "skipped_verified_resume" if "[RESUME VERIFIED]" in log_path.read_text() else "done"
+    return {"job_id": job["job_id"], "status": status, "wall_s": wall_s, "out_dir": str(out_dir)}
 
 
 def run_job_batch(jobs: List[dict], workers: int, stage_title: str) -> List[dict]:
@@ -115,12 +135,30 @@ def aggregate_suite(out_dir: Path, onnx_cards: List[dict]) -> dict:
     """Aggregate all completed fold_result.json files into suite_summary.json & SUITE_REPORT.md."""
     exp_dirs = sorted([p for p in out_dir.iterdir() if p.is_dir() and p.name != "k230_onnx_exports"])
     summary_by_exp: Dict[str, dict] = {}
+    suite_data_fp = None
 
     for ed in exp_dirs:
         fold_files = sorted(ed.glob("holdout_*/fold_result.json"))
         if not fold_files:
             continue
-        folds = [json.loads(fp.read_text()) for fp in fold_files]
+        folds = []
+        temps = set()
+        for path in fold_files:
+            f = json.loads(path.read_text())
+            if f.get("protocol_version") != EVAL_PROTOCOL_VERSION or not continuous.complete(f):
+                raise ValueError(f"Incompatible or incomplete fold: {path}")
+            cfg = ExperimentConfig(**f["config"])
+            temp = float(f["test_temp_c"])
+            if (cfg.exp_name != ed.name or temp in temps
+                    or path.parent.name != f"holdout_{temp_to_tag(temp)}C"):
+                raise ValueError(f"Misplaced or duplicate fold: {path}")
+            temps.add(temp)
+            if suite_data_fp is None:
+                suite_data_fp = f["data_fingerprint"]
+            if folds and f["config"] != folds[0]["config"]:
+                raise ValueError(f"Different training configurations under {ed}")
+            sig = build_protocol_signature(cfg, temp, suite_data_fp, f["members"], f["teacher_sha256"])
+            folds.append(verify_existing_fold_result(path, sig))
         primary_br = folds[0]["config"]["thermal_branch"]
 
         per_fold_compact = {}
@@ -170,6 +208,8 @@ def aggregate_suite(out_dir: Path, onnx_cards: List[dict]) -> dict:
                 "temp_mismatch_plus4_frame_auc": tm4,
                 "morph_track2_proto_auc": mp,
                 "morph_dual_auc": md,
+                "alarm_audit": fr["continuous_alarm"]["status"],
+                "continuous_test": fr["continuous_test"],
                 "fold_wall_s": fr["fold_wall_s"],
             }
 
@@ -225,6 +265,18 @@ def aggregate_suite(out_dir: Path, onnx_cards: List[dict]) -> dict:
             f"{fmt(ag['mae_no_temp_h'])} | {fmt(ag['frame_far_gt_2h_pct'])} | {fmt(ag['arrest_6h_frame_auc'])} | "
             f"{fmt(ag['delay_0_5x_frame_auc'])} | {fmt(ag['temp_mismatch_plus4_frame_auc'])} | {fmt(ag['morph_track2_proto_auc'])} |"
         )
+    lines.extend(["", "## Continuous alarms on held-out temperatures", "",
+                  "FP counts normal trajectories. Simulated hits require the target channel "
+                  "before any alarm in the paired control. The audit uses internal validation donors.",
+                  "", "| Experiment | Fold | Audit | Normal FP | Scenario | Target hits | Within 6 h | Early | Ineligible |",
+                  "|---|---|---|---|---|---|---|---|---|"])
+    for name, info in summary_by_exp.items():
+        for temp, fold in info["per_fold"].items():
+            m = fold["continuous_test"]["locked"]
+            for kind, counts in m["by_scenario"].items():
+                lines.append(f"| {name} | {temp} | {fold['alarm_audit']} | {m['normal_fp']}/{m['normal_n']} "
+                             f"| {kind} | {counts['target_paired']}/{counts['n']} | {counts['target_within_6h']} "
+                             f"| {counts['early']} | {counts['ineligible']} |")
     if suite_summary["onnx_exports"]:
         lines.extend(["", "## K230 Split ONNX Exports", ""])
         for ox in suite_summary["onnx_exports"]:

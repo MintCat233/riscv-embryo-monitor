@@ -95,7 +95,8 @@ def main() -> None:
             if task:
                 active_req["id"] = task["request_id"]
                 urls = task["frame_urls"]
-                for i, u in enumerate(urls):
+                early = task.get("early_urls") or []
+                for i, u in enumerate(urls + early):
                     png = http_bytes(args.webui, u)
                     send_cmd({"op": "write_frame", "index": i, "b64": base64.b64encode(png).decode("ascii")})
                     time.sleep(0.08)
@@ -104,6 +105,9 @@ def main() -> None:
                     "request_id": task["request_id"],
                     "model_id": task["model_id"],
                     "num_frames": len(urls),
+                    "num_early": len(early),
+                    "frame_times_s": task.get("frame_times_s"),
+                    "temp_c": task.get("temp_c", 28.0),
                     "frame_keys": urls,
                     "track_id": task.get("track_id"),
                     "current_time_days": task["current_time_days"],

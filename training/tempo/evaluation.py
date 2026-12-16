@@ -21,7 +21,8 @@ Evaluates:
        - morph_perturb_track2 (Track-2 morphological anomaly sensitivity)
      Works identically for decoupled heads AND early_concat_shortcut counter-proof!
 """
-from typing import Callable, Dict, List, Optional, Tuple
+import hashlib
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -106,7 +107,7 @@ def compute_sliding_slope(stage_pred: np.ndarray, t_elapsed: np.ndarray, win_h: 
 def predict_ensemble_sequence(
     models: List[torch.nn.Module],
     feat_in: np.ndarray,
-    temp_c: float,
+    temp_c: Union[float, np.ndarray],
     t_elapsed: np.ndarray,
     device: torch.device,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -119,7 +120,8 @@ def predict_ensemble_sequence(
     """
     L = len(feat_in)
     x = torch.from_numpy(feat_in[None, :, :]).to(device)
-    t_tensor = torch.full((1, L), float(temp_c), dtype=torch.float32, device=device)
+    temperatures = np.broadcast_to(np.asarray(temp_c, dtype=np.float32), (L,)).copy()
+    t_tensor = torch.from_numpy(temperatures[None, :]).to(device)
     te_tensor = torch.from_numpy(np.asarray(t_elapsed, dtype=np.float32)[None, :]).to(device)
 
     preds, auxs, states = [], [], []
@@ -137,16 +139,105 @@ def predict_ensemble_sequence(
     return stage_pred, stage_aux, state_norm
 
 
-def _has_consec_run(mask_bool: np.ndarray, min_run: int = 3) -> bool:
+def _first_consec_trigger_idx(mask_bool: np.ndarray, min_run: int = 3) -> Optional[int]:
+    """
+    Return the frame index where the alarm ACTUALLY FIRES (the min_run-th consecutive True),
+    or None if the trajectory never triggers. Used identically for normal AND abnormal trajectories.
+    """
     run = 0
-    for v in mask_bool:
+    for idx, v in enumerate(mask_bool):
         if v:
             run += 1
             if run >= min_run:
-                return True
+                return idx
         else:
             run = 0
-    return False
+    return None
+
+
+def _has_consec_run(mask_bool: np.ndarray, min_run: int = 3) -> bool:
+    return _first_consec_trigger_idx(mask_bool, min_run=min_run) is not None
+
+
+def calibrate_locked_alert_rules(
+    models: List[torch.nn.Module],
+    val_embs: List[dict],
+    thermal_branches: Dict[str, BaseThermalBranch],
+    uncertainty_model: UncertaintyBandModel,
+    proto_bank: StagePrototypeBank,
+    device: torch.device,
+    warmup_hpf: float = 2.0,
+    min_consec_frames: int = 3,
+    fixed_raw_tau_h: float = 2.0,
+    target_frame_fpr: float = 0.05,
+) -> dict:
+    """
+    Calibrate and LOCK all alert thresholds, consecutive-frame count, and warmup time
+    STRICTLY on internal validation embryos (`val_embs` from training temperatures ONLY).
+    Zero test-temperature trajectories are touched here.
+    """
+    if not val_embs:
+        raise ValueError("val_embs must be non-empty to calibrate locked alert rules without test leakage.")
+
+    val_outputs = []
+    for e in val_embs:
+        p_v, _, z_v = predict_ensemble_sequence(models, e["feat_in"], e["temp_c"], e["t_elapsed"], device)
+        val_outputs.append((p_v, z_v))
+
+    q_pct = (1.0 - float(target_frame_fpr)) * 100.0
+    pr_scale = max(proto_bank.global_p95, 1e-3)
+    per_branch: Dict[str, dict] = {}
+
+    for bname, branch in thermal_branches.items():
+        raw_all, z_all, dual_all = [], [], []
+        per_emb_scores = []
+        for e, (pv, zv) in zip(val_embs, val_outputs):
+            s_env = branch.predict_stage(e["temp_c"], e["t_elapsed"], e["hpf_init"])
+            valid = e["t_hpf"] >= warmup_hpf
+            if int(valid.sum()) == 0:
+                continue
+            sc_raw = np.abs(pv[valid] - s_env[valid])
+            sig = uncertainty_model.predict_sigma(e["temp_c"], s_env[valid])
+            sc_z = sc_raw / np.maximum(sig, 1e-4)
+            pr = proto_bank.score(zv[valid], s_env[valid])
+            dual = np.maximum(sc_z / 2.5, pr / pr_scale)
+            raw_all.append(sc_raw)
+            z_all.append(sc_z)
+            dual_all.append(dual)
+            per_emb_scores.append((sc_raw, sc_z, dual))
+
+        if not raw_all:
+            raise ValueError(f"No valid post-warmup frames in val_embs for branch={bname}")
+
+        tau_raw = float(np.percentile(np.concatenate(raw_all), q_pct))
+        tau_z = float(np.percentile(np.concatenate(z_all), q_pct))
+        tau_dual = float(np.percentile(np.concatenate(dual_all), q_pct))
+
+        n_v_embs = len(per_emb_scores)
+        far_fixed = sum(_has_consec_run(sr > fixed_raw_tau_h, min_run=min_consec_frames) for sr, _, _ in per_emb_scores)
+        far_raw = sum(_has_consec_run(sr > tau_raw, min_run=min_consec_frames) for sr, _, _ in per_emb_scores)
+        far_dual = sum(_has_consec_run(sd > tau_dual, min_run=min_consec_frames) for _, _, sd in per_emb_scores)
+
+        # Store FULL IEEE-754 float precision (zero rounding!) so validation FAR and test replay
+        # execute against the EXACT SAME floating-point threshold bit-for-bit.
+        per_branch[bname] = {
+            "tau_raw_val_p95_h": tau_raw,
+            "tau_z_val_p95": tau_z,
+            "tau_dual_val_p95": tau_dual,
+            "val_normal_embryo_far_fixed_2h_pct": round(100.0 * far_fixed / max(n_v_embs, 1), 2),
+            "val_normal_embryo_far_val_p95_raw_pct": round(100.0 * far_raw / max(n_v_embs, 1), 2),
+            "val_normal_embryo_far_val_p95_dual_pct": round(100.0 * far_dual / max(n_v_embs, 1), 2),
+        }
+
+    return {
+        "calibration_source": "internal_val_embryos_train_temps_only",
+        "n_val_embryos": len(val_embs),
+        "warmup_hpf": float(warmup_hpf),
+        "min_consec_frames": int(min_consec_frames),
+        "fixed_raw_tau_h": float(fixed_raw_tau_h),
+        "target_frame_fpr": float(target_frame_fpr),
+        "per_branch": per_branch,
+    }
 
 
 def eval_normal_residuals(
@@ -254,14 +345,14 @@ def _build_anomaly_scenario(
 
     if anomaly_type in ("arrest_4h", "arrest_6h", "arrest_8h"):
         h_cut = float(anomaly_type.split("_")[1].replace("h", ""))
-        oidx = min(int(np.searchsorted(t_hpf, h_cut)), max(1, L - 10))
+        oidx = min(int(np.searchsorted(t_hpf, h_cut)), L - 1)
         idxs = np.arange(L)
         idxs[oidx:] = oidx
         return feat[idxs].copy(), true_temp, oidx, float(t_hpf[oidx])
 
     if anomaly_type in ("delay_0.5x", "delay_0.7x"):
         factor = 0.5 if anomaly_type == "delay_0.5x" else 0.7
-        oidx = min(int(np.searchsorted(t_hpf, 4.0)), max(1, L - 10))
+        oidx = min(int(np.searchsorted(t_hpf, 4.0)), L - 1)
         idxs = np.arange(L)
         post = np.arange(L - oidx, dtype=np.float64)
         idxs[oidx:] = np.clip(oidx + np.floor(post * factor).astype(np.int64), 0, L - 1)
@@ -272,13 +363,13 @@ def _build_anomaly_scenario(
         tag = anomaly_type.replace("temp_mismatch_", "")
         sign = 1.0 if tag.startswith("plus") else -1.0
         mag = float(tag.replace("plus", "").replace("minus", ""))
-        oidx = min(int(np.searchsorted(t_hpf, 2.0)), max(1, L - 10))
+        oidx = min(int(np.searchsorted(t_hpf, 2.0)), L - 1)
         return feat.copy(), true_temp + sign * mag, oidx, float(t_hpf[oidx])
 
     if anomaly_type == "morph_perturb_track2":
         # Morphological anomaly (e.g., localized tissue malformation / necrosis) starting at 8h:
         # Perturbs feature direction off the normal developmental manifold while keeping rough norm!
-        oidx = min(int(np.searchsorted(t_hpf, 8.0)), max(1, L - 10))
+        oidx = min(int(np.searchsorted(t_hpf, 8.0)), L - 1)
         f_abn = feat.copy()
         D = feat.shape[1]
         perm = rng.permutation(D)
@@ -305,6 +396,35 @@ STRESS_TEST_TYPES: List[str] = [
 ]
 
 
+def scenario_inputs(e, kind, seed):
+    """Use one reproducible perturbation per donor, independent of batch order."""
+    key = f"{seed}/{e.get('embryo_id', 'anonymous')}/{kind}".encode()
+    rng = np.random.default_rng(int.from_bytes(hashlib.sha256(key).digest()[:8], "big"))
+    # Never move a late event earlier to manufacture enough post-event frames.
+    onset = (float(kind.split("_")[1][:-1]) if kind.startswith("arrest_") else
+             4.0 if kind.startswith("delay_") else 8.0 if kind == "morph_perturb_track2" else 2.0)
+    if e["t_hpf"][-1] < onset:
+        return e["feat_in"], np.full(e["L"], e["temp_c"], np.float32), e["L"]
+    feat, reported, start, _ = _build_anomaly_scenario(e, kind, rng)
+    # The frozen or slowed image at the pivot is still the original frame.
+    if kind.startswith(("arrest_", "delay_")):
+        start += 1
+    sensor = np.full(e["L"], e["temp_c"], dtype=np.float32)
+    sensor[start:] = reported
+    return feat, sensor, start
+
+
+def scenario_clock(e, branch, reported, start):
+    """Integrate a changed sensor reading forward from its timestamp only."""
+    hours = np.asarray(e["t_elapsed"], dtype=np.float32)
+    normal = branch.predict_stage(e["temp_c"], hours, e["hpf_init"])
+    if reported == e["temp_c"] or start >= len(hours):
+        return normal
+    result = normal.copy()
+    result[start:] = branch.predict_stage(reported, hours[start:] - hours[start], normal[start])
+    return result
+
+
 def evaluate_anomaly_stress_suite(
     models: List[torch.nn.Module],
     test_embs: List[dict],
@@ -312,17 +432,24 @@ def evaluate_anomaly_stress_suite(
     primary_branch_name: str,
     uncertainty_model: UncertaintyBandModel,
     proto_bank: StagePrototypeBank,
+    locked_alert_rules: dict,
     device: torch.device,
     max_s_env: float = 999.0,
     seed: int = 20261203,
 ) -> Dict[str, dict]:
     """
-    Run the complete anomaly stress-test suite on all held-out test embryos.
-    Reports metrics for the primary thermal branch, plus `no_temp` and `eat_linear`
-    comparisons for every scenario.
+    Run the complete anomaly stress-test suite on all held-out test embryos by replaying
+    the FROZEN `locked_alert_rules` (calibrated strictly on internal validation embryos).
+    Both normal and abnormal trajectories are evaluated under the EXACT SAME alarm rule:
+      (score > locked_threshold) for `min_consec_frames` consecutive frames after `warmup_hpf`.
+    Zero test-set percentile fitting is performed.
     """
-    rng = np.random.default_rng(seed)
+    if not locked_alert_rules or "per_branch" not in locked_alert_rules:
+        raise ValueError("locked_alert_rules (calibrated strictly on internal val_embs) is required.")
 
+    warmup_hpf = float(locked_alert_rules["warmup_hpf"])
+    min_consec = int(locked_alert_rules["min_consec_frames"])
+    fixed_tau_h = float(locked_alert_rules["fixed_raw_tau_h"])
     # Pre-compute normal predictions once
     norm_outputs = []
     for e in test_embs:
@@ -339,14 +466,19 @@ def evaluate_anomaly_stress_suite(
         abn_outputs = []
         meta_list = []
         for e in test_embs:
-            f_abn, rep_temp, oidx, ohpf = _build_anomaly_scenario(e, atype, rng)
-            p_a, _, z_a = predict_ensemble_sequence(models, f_abn, rep_temp, e["t_elapsed"], device)
+            f_abn, sensor, oidx = scenario_inputs(e, atype, seed)
+            rep_temp = float(sensor[-1])
+            ohpf = float(e["t_hpf"][min(oidx, e["L"] - 1)])
+            p_a, _, z_a = predict_ensemble_sequence(models, f_abn, sensor, e["t_elapsed"], device)
             abn_outputs.append((p_a, z_a))
             meta_list.append((rep_temp, oidx, ohpf))
 
         scenario_res: Dict[str, dict] = {}
         for bname in compare_branches:
             branch = thermal_branches[bname]
+            b_rule = locked_alert_rules["per_branch"][bname]
+            tau_raw_val = float(b_rule["tau_raw_val_p95_h"])
+            tau_dual_val = float(b_rule["tau_dual_val_p95"])
 
             fy_raw, fs_raw, ey_raw, es_raw = [], [], [], []
             fy_z, fs_z, ey_z, es_z = [], [], [], []
@@ -354,41 +486,46 @@ def evaluate_anomaly_stress_suite(
             fy_proto, fs_proto, ey_proto, es_proto = [], [], [], []
             fy_dual, fs_dual, ey_dual, es_dual = [], [], [], []
 
-            norm_raw_all, norm_z_all, norm_dual_all = [], [], []
             per_emb_records = []
 
             for e, (pn, zn), (pa, za), (rep_temp, oidx, ohpf) in zip(test_embs, norm_outputs, abn_outputs, meta_list):
                 s_env_norm = branch.predict_stage(e["temp_c"], e["t_elapsed"], e["hpf_init"])
-                s_env_abn = branch.predict_stage(rep_temp, e["t_elapsed"], e["hpf_init"])
+                s_env_abn = scenario_clock(e, branch, rep_temp, oidx)
                 r_env_norm = branch.predict_rate(e["temp_c"])
                 r_env_abn = branch.predict_rate(rep_temp)
 
-                valid = (np.arange(e["L"]) > oidx) & (s_env_norm <= max_s_env)
-                if int(valid.sum()) < 4:
+                full_valid = (e["t_hpf"] >= warmup_hpf) & (s_env_norm <= max_s_env)
+                post_valid = full_valid & (np.arange(e["L"]) >= oidx)
+                if int(post_valid.sum()) < max(4, min_consec):
                     continue
 
-                # Track 1A: Raw cross-modal residual |s_vis - s_env|
-                sc_raw_n = np.abs(pn[valid] - s_env_norm[valid])
-                sc_raw_a = np.abs(pa[valid] - s_env_abn[valid])
-
-                # Track 1B: Standardized residual |z_tempo| = |s_vis - s_env| / sigma(T, s_env)
-                sig_n = uncertainty_model.predict_sigma(e["temp_c"], s_env_norm[valid])
-                sig_a = uncertainty_model.predict_sigma(rep_temp, s_env_abn[valid])
-                sc_z_n = sc_raw_n / np.maximum(sig_n, 1e-4)
-                sc_z_a = sc_raw_a / np.maximum(sig_a, 1e-4)
-
-                # Track 1C: Sliding-window rate deviation
-                sl_n = np.abs(compute_sliding_slope(pn, e["t_elapsed"])[valid] - r_env_norm)
-                sl_a = np.abs(compute_sliding_slope(pa, e["t_elapsed"])[valid] - r_env_abn)
-
-                # Track 2: Stage-binned morphological prototype cosine distance
-                pr_n = proto_bank.score(zn[valid], s_env_norm[valid])
-                pr_a = proto_bank.score(za[valid], s_env_abn[valid])
+                # Compute full post-warmup trajectory scores (NEVER slice away pre-onset alarms!)
+                sc_raw_n_full = np.abs(pn[full_valid] - s_env_norm[full_valid])
+                sc_raw_a_full = np.abs(pa[full_valid] - s_env_abn[full_valid])
+                sig_n_full = uncertainty_model.predict_sigma(e["temp_c"], s_env_norm[full_valid])
+                sig_a_full = uncertainty_model.predict_sigma(rep_temp, s_env_abn[full_valid])
+                before = np.flatnonzero(full_valid) < oidx
+                sig_a_full[before] = sig_n_full[before]
+                sc_z_n_full = sc_raw_n_full / np.maximum(sig_n_full, 1e-4)
+                sc_z_a_full = sc_raw_a_full / np.maximum(sig_a_full, 1e-4)
+                pr_n_full = proto_bank.score(zn[full_valid], s_env_norm[full_valid])
+                pr_a_full = proto_bank.score(za[full_valid], s_env_abn[full_valid])
                 pr_scale = max(proto_bank.global_p95, 1e-3)
+                dual_n_full = np.maximum(sc_z_n_full / 2.5, pr_n_full / pr_scale)
+                dual_a_full = np.maximum(sc_z_a_full / 2.5, pr_a_full / pr_scale)
 
-                # Dual-track fused anomaly score: max(z_tempo / 2.5, proto_cos_dist / p95)
-                dual_n = np.maximum(sc_z_n / 2.5, pr_n / pr_scale)
-                dual_a = np.maximum(sc_z_a / 2.5, pr_a / pr_scale)
+                # Post-onset slice strictly for post-onset ROC-AUC
+                post_in_full = post_valid[full_valid]
+                sc_raw_n = sc_raw_n_full[post_in_full]
+                sc_raw_a = sc_raw_a_full[post_in_full]
+                sc_z_n = sc_z_n_full[post_in_full]
+                sc_z_a = sc_z_a_full[post_in_full]
+                sl_n = np.abs(compute_sliding_slope(pn, e["t_elapsed"])[post_valid] - r_env_norm)
+                sl_a = np.abs(compute_sliding_slope(pa, e["t_elapsed"])[post_valid] - r_env_abn)
+                pr_n = pr_n_full[post_in_full]
+                pr_a = pr_a_full[post_in_full]
+                dual_n = dual_n_full[post_in_full]
+                dual_a = dual_a_full[post_in_full]
 
                 n_v = len(sc_raw_n)
                 zeros = np.zeros(n_v, dtype=np.int64)
@@ -405,42 +542,52 @@ def evaluate_anomaly_stress_suite(
                 ey_proto.extend([0, 1]); es_proto.extend([float(pr_n.max()), float(pr_a.max())])
                 ey_dual.extend([0, 1]); es_dual.extend([float(dual_n.max()), float(dual_a.max())])
 
-                norm_raw_all.append(sc_raw_n)
-                norm_z_all.append(sc_z_n)
-                norm_dual_all.append(dual_n)
-                per_emb_records.append((e["t_hpf"][valid], ohpf, sc_raw_n, sc_raw_a, sc_z_a, dual_a))
+                # Pass FULL post-warmup trajectory to alarm replay so pre-onset early alarms are NEVER dropped!
+                per_emb_records.append((e["t_hpf"][full_valid], ohpf, sc_raw_n_full, sc_raw_a_full, dual_n_full, dual_a_full))
 
-            if not norm_raw_all:
+            if not per_emb_records:
                 scenario_res[bname] = {"n_embryos": 0}
                 continue
 
-            tau_raw_5pct = float(np.percentile(np.concatenate(norm_raw_all), 95))
-            tau_dual_5pct = float(np.percentile(np.concatenate(norm_dual_all), 95))
+            # Replay BOTH normal and abnormal FULL post-warmup trajectories under the EXACT SAME
+            # full-precision validation-locked rule (min_consec consecutive frames after warmup_hpf).
+            # Explicitly separate pre-onset early false alarms (alarm_hpf < ohpf) from clean post-onset detections!
+            def _classify_pair(sc_n, sc_a, t_full, ohpf, tau):
+                n_idx = _first_consec_trigger_idx(sc_n > tau, min_run=min_consec)
+                a_idx = _first_consec_trigger_idx(sc_a > tau, min_run=min_consec)
+                n_far = n_idx is not None
+                if a_idx is None:
+                    return n_far, False, False, None
+                alarm_hpf = float(t_full[a_idx])
+                if alarm_hpf < ohpf:
+                    return n_far, True, False, None
+                return n_far, False, True, alarm_hpf - ohpf
 
-            det_2h, dly_2h = 0, []
-            det_5fpr, dly_5fpr = 0, []
-            det_dual_5fpr, dly_dual_5fpr = 0, []
-            far_2h_embs = 0
+            far_2h_embs, pre_2h_embs, det_2h, dly_2h = 0, 0, 0, []
+            far_val_raw_embs, pre_val_raw_embs, det_val_raw, dly_val_raw = 0, 0, 0, []
+            far_val_dual_embs, pre_val_dual_embs, det_val_dual, dly_val_dual = 0, 0, 0, []
 
-            for t_post, ohpf, sc_raw_n, sc_raw_a, sc_z_a, dual_a in per_emb_records:
-                if _has_consec_run(sc_raw_n > 2.0, min_run=3):
-                    far_2h_embs += 1
-                h2 = np.where(sc_raw_a > 2.0)[0]
-                if len(h2) > 0:
-                    det_2h += 1
-                    dly_2h.append(float(t_post[h2[0]] - ohpf))
-                h5 = np.where(sc_raw_a > tau_raw_5pct)[0]
-                if len(h5) > 0:
-                    det_5fpr += 1
-                    dly_5fpr.append(float(t_post[h5[0]] - ohpf))
-                hd = np.where(dual_a > tau_dual_5pct)[0]
-                if len(hd) > 0:
-                    det_dual_5fpr += 1
-                    dly_dual_5fpr.append(float(t_post[hd[0]] - ohpf))
+            for t_full, ohpf, sc_raw_n, sc_raw_a, dual_n, dual_a in per_emb_records:
+                nf, pf, cd, dl = _classify_pair(sc_raw_n, sc_raw_a, t_full, ohpf, fixed_tau_h)
+                if nf: far_2h_embs += 1
+                if pf: pre_2h_embs += 1
+                if cd: det_2h += 1; dly_2h.append(dl)
+
+                nf, pf, cd, dl = _classify_pair(sc_raw_n, sc_raw_a, t_full, ohpf, tau_raw_val)
+                if nf: far_val_raw_embs += 1
+                if pf: pre_val_raw_embs += 1
+                if cd: det_val_raw += 1; dly_val_raw.append(dl)
+
+                nf, pf, cd, dl = _classify_pair(dual_n, dual_a, t_full, ohpf, tau_dual_val)
+                if nf: far_val_dual_embs += 1
+                if pf: pre_val_dual_embs += 1
+                if cd: det_val_dual += 1; dly_val_dual.append(dl)
 
             n_e = len(per_emb_records)
             scenario_res[bname] = {
                 "n_embryos": n_e,
+                "locked_rule_warmup_hpf": warmup_hpf,
+                "locked_rule_min_consec_frames": min_consec,
                 "frame_auc_raw": round(roc_auc_numpy(np.concatenate(fy_raw), np.concatenate(fs_raw)), 4),
                 "embryo_auc_raw": round(roc_auc_numpy(np.array(ey_raw), np.array(es_raw)), 4),
                 "frame_auc_z_tempo": round(roc_auc_numpy(np.concatenate(fy_z), np.concatenate(fs_z)), 4),
@@ -450,14 +597,23 @@ def evaluate_anomaly_stress_suite(
                 "embryo_auc_proto_track2": round(roc_auc_numpy(np.array(ey_proto), np.array(es_proto)), 4),
                 "frame_auc_dual_track": round(roc_auc_numpy(np.concatenate(fy_dual), np.concatenate(fs_dual)), 4),
                 "embryo_auc_dual_track": round(roc_auc_numpy(np.array(ey_dual), np.array(es_dual)), 4),
-                "recall_at_2_0h_pct": round(100.0 * det_2h / max(n_e, 1), 2),
-                "mean_delay_at_2_0h_h": round(float(np.mean(dly_2h)), 3) if dly_2h else None,
-                "normal_embryo_far_consec3_2h_pct": round(100.0 * far_2h_embs / max(n_e, 1), 2),
-                "tau_raw_5pct_fpr_h": round(tau_raw_5pct, 3),
-                "recall_at_5pct_fpr_pct": round(100.0 * det_5fpr / max(n_e, 1), 2),
-                "mean_delay_at_5pct_fpr_h": round(float(np.mean(dly_5fpr)), 3) if dly_5fpr else None,
-                "dual_recall_at_5pct_fpr_pct": round(100.0 * det_dual_5fpr / max(n_e, 1), 2),
-                "dual_mean_delay_at_5pct_fpr_h": round(float(np.mean(dly_dual_5fpr)), 3) if dly_dual_5fpr else None,
+                "normal_embryo_far_consec_fixed_2h_pct": round(100.0 * far_2h_embs / max(n_e, 1), 2),
+                "pre_onset_false_alarm_fixed_2h_pct": round(100.0 * pre_2h_embs / max(n_e, 1), 2),
+                "post_onset_clean_recall_fixed_2h_pct": round(100.0 * det_2h / max(n_e, 1), 2),
+                "any_alarm_fixed_2h_pct": round(100.0 * (pre_2h_embs + det_2h) / max(n_e, 1), 2),
+                "mean_delay_consec_fixed_2h_h": round(float(np.mean(dly_2h)), 3) if dly_2h else None,
+                "val_locked_tau_raw_p95_h": tau_raw_val,
+                "normal_embryo_far_val_locked_raw_pct": round(100.0 * far_val_raw_embs / max(n_e, 1), 2),
+                "pre_onset_false_alarm_val_locked_raw_pct": round(100.0 * pre_val_raw_embs / max(n_e, 1), 2),
+                "post_onset_clean_recall_val_locked_raw_pct": round(100.0 * det_val_raw / max(n_e, 1), 2),
+                "any_alarm_val_locked_raw_pct": round(100.0 * (pre_val_raw_embs + det_val_raw) / max(n_e, 1), 2),
+                "mean_delay_val_locked_raw_h": round(float(np.mean(dly_val_raw)), 3) if dly_val_raw else None,
+                "val_locked_tau_dual_p95": tau_dual_val,
+                "normal_embryo_far_val_locked_dual_pct": round(100.0 * far_val_dual_embs / max(n_e, 1), 2),
+                "pre_onset_false_alarm_val_locked_dual_pct": round(100.0 * pre_val_dual_embs / max(n_e, 1), 2),
+                "post_onset_clean_recall_val_locked_dual_pct": round(100.0 * det_val_dual / max(n_e, 1), 2),
+                "any_alarm_val_locked_dual_pct": round(100.0 * (pre_val_dual_embs + det_val_dual) / max(n_e, 1), 2),
+                "dual_mean_delay_val_locked_h": round(float(np.mean(dly_val_dual)), 3) if dly_val_dual else None,
             }
 
         suite_results[atype] = scenario_res

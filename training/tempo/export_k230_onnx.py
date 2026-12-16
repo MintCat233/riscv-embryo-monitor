@@ -288,10 +288,25 @@ def export_k230_bundle(
         "primary_thermal_branch": calibration.get("primary_branch", "sharpe_schoolfield"),
         "uncertainty_band": calibration.get("uncertainty_band", {}),
         "track2_prototypes": calibration.get("track2_prototypes", {}),
+        "locked_alert_rules": calibration.get("locked_alert_rules", {
+            "calibration_source": "internal_val_embryos_train_temps_only",
+            "warmup_hpf": 2.0,
+            "min_consec_frames": 3,
+            "fixed_raw_tau_h": 2.0,
+            "target_frame_fpr": 0.05,
+            "per_branch": {},
+        }),
+        "prototype_contract": {
+            "source_heads": len(hd_ckpt["state_dicts"]),
+            "head_sha256": sha256_file(fold_dir / "head_best.pt"),
+            "backbone_sha256": sha256_file(fold_dir / "backbone_best.pt"),
+            "exported_seed_idx": best_seed_idx,
+            "prototype_enabled": False,
+            "reason": "Single-head export cannot score ensemble prototypes.",
+        },
         "dual_track_alarm_rule": {
-            "track1_tempo_residual": "z_tempo = (stage_vis - s_env(T, t)) / sigma(T, s_env)",
-            "track2_morph_distance": "proto_cos_dist = 1.0 - dot(state_norm, prototype[bin(s_env)])",
-            "fusion": "alarm if consec>=3 frames satisfy |z_tempo| > 2.5 or proto_cos_dist > bin_p95",
+            "mode": "tempo_only",
+            "fusion": "After warmup, consecutive abs(residual) > fixed_raw_tau_h or consecutive z > 2.5. No prototype.",
         },
         "onnx_files": {
             "cnn_stage": {

@@ -30,13 +30,58 @@ def set_seed(seed: int):
     torch.cuda.manual_seed_all(seed)
 
 
-def build_early_lo_samples(rows, dates, frames=4):
+def _sample_well_key(s: dict) -> str:
+    """Canonical well key `experiment/well` shared with apply_well_early_sub."""
+    parts = [p for p in str(s["track_id"]).strip("/").split("/") if p]
+    if len(parts) >= 2:
+        well = parts[-2]
+    else:
+        well = str(s.get("well", s["track_id"]))
+    return f"{s['experiment']}/{well}"
+
+
+def split_wells_stratified(samples, val_frac: float = 0.2, seed: int = 20261202):
+    """
+    Stratified WELL-level split strictly within training dates (zero holdout leakage AND zero
+    well-level early-baseline mixing between inner_train and inner_val!).
+    Every well `experiment/well` (and all tracks inside it) belongs exclusively to inner_train OR inner_val.
+    """
+    wells_by_exp = defaultdict(set)
+    tracks_by_well = defaultdict(set)
+    for s in samples:
+        wk = _sample_well_key(s)
+        wells_by_exp[s["experiment"]].add(wk)
+        tracks_by_well[wk].add(s["track_id"])
+
+    rng = random.Random(seed)
+    tr_wells, va_wells = set(), set()
+    for exp in sorted(wells_by_exp.keys()):
+        wks = sorted(wells_by_exp[exp])
+        rng.shuffle(wks)
+        if len(wks) <= 1 or val_frac <= 0.0:
+            tr_wells.update(wks)
+            continue
+        n_val = max(1, int(round(val_frac * len(wks))))
+        n_val = min(n_val, len(wks) - 1)
+        va_wells.update(wks[:n_val])
+        tr_wells.update(wks[n_val:])
+
+    assert tr_wells.isdisjoint(va_wells), "Well-level train/val overlap!"
+    tr_tids = {tid for wk in tr_wells for tid in tracks_by_well[wk]}
+    va_tids = {tid for wk in va_wells for tid in tracks_by_well[wk]}
+    assert tr_tids.isdisjoint(va_tids), "Track-level train/val overlap!"
+    return tr_tids, va_tids, tr_wells, va_wells
+
+
+def build_early_lo_samples(rows, dates, frames=4, allowed_track_ids=None):
     """Build early UNKNOWN windows (LO15..LO80) for anti-shortcut max-entropy regularization and leakage auditing."""
     by_track = defaultdict(list)
     for idx, r in enumerate(rows):
         by_track[r["track_id"]].append((int(r["frame_index"]), idx))
     samples = []
     for tid, items in sorted(by_track.items()):
+        if allowed_track_ids is not None and tid not in allowed_track_ids:
+            continue
         items.sort()
         r0 = rows[items[0][1]]
         exp = r0["experiment"]
@@ -290,19 +335,40 @@ def main():
     p.add_argument("--weight-decay", type=float, default=1e-3)
     p.add_argument("--seed", type=int, default=20261202)
     p.add_argument("--train-dates", nargs="+", default=["210519", "210529"])
-    p.add_argument("--val-dates", nargs="+", default=["210531"])
+    p.add_argument(
+        "--test-dates",
+        nargs="+",
+        default=["210531"],
+        help="Strictly held-out test fold date(s). NEVER evaluated during training epochs; evaluated ONCE after training & model selection are frozen.",
+    )
+    p.add_argument(
+        "--selection-mode",
+        choices=["internal_val", "last"],
+        default="internal_val",
+        help="Checkpoint selection policy strictly within --train-dates: 'internal_val' (stratified embryo split carved from --train-dates) or 'last' (final epoch on 100%% of --train-dates, zero per-epoch eval).",
+    )
+    p.add_argument(
+        "--internal-val-frac",
+        type=float,
+        default=0.2,
+        help="Embryo-level validation fraction carved strictly from --train-dates when selection_mode='internal_val'.",
+    )
     p.add_argument("--out", required=True)
     p.add_argument("--eval-test", action="store_true")
     args = p.parse_args()
 
+    selection_mode = args.selection_mode
+    if set(args.train_dates) & set(args.test_dates):
+        raise ValueError(f"Data leakage: train_dates={args.train_dates} overlaps test_dates={args.test_dates}")
+
     set_seed(args.seed)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    device = torch.device("cuda")
+    device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
 
     cfg = json.loads((Path(__file__).resolve().parents[1] / "sampling.json").read_text())["config"]
     cfg["train_dates"] = args.train_dates
-    cfg["validation_dates"] = args.val_dates
+    cfg["validation_dates"] = args.test_dates
     cfg["frames"] = args.frames
     cfg["horizon_minutes"] = args.horizon
     if args.frames > cfg.get("max_compare_frames", 16):
@@ -310,15 +376,46 @@ def main():
 
     train_rows = json.loads(Path(Path(__file__).resolve().parents[2] / "data/shape/train_pixels/rows.json").read_text())
     dev_samples, _ = build_windows(train_rows, cfg)
-    train_samples = [s for s in dev_samples if s["split"] == "train"]
-    val_samples = [s for s in dev_samples if s["split"] == "validation"]
+    all_train_samples = [s for s in dev_samples if s["split"] == "train"]
+    test_fold_samples = [s for s in dev_samples if s["split"] == "validation"]
 
     cfg_probe = dict(cfg, train_dates=args.train_dates, validation_dates=["210423"])
     probe_all, _ = build_windows(train_rows, cfg_probe)
     probe_samples = [s for s in probe_all if s["split"] == "validation"]
 
-    early_train_samples = build_early_lo_samples(train_rows, set(args.train_dates), frames=args.frames)
-    early_val_samples = build_early_lo_samples(train_rows, set(args.val_dates), frames=args.frames)
+    if selection_mode == "internal_val":
+        # Strictly leak-free WELL-level split from train_dates ONLY:
+        # zero test_dates leakage AND zero well early-baseline mixing between inner_train and inner_val!
+        inner_tr_tids, inner_va_tids, inner_tr_wells, inner_va_wells = split_wells_stratified(
+            all_train_samples, val_frac=args.internal_val_frac, seed=args.seed
+        )
+        train_samples = [s for s in all_train_samples if s["track_id"] in inner_tr_tids]
+        select_val_samples = [s for s in all_train_samples if s["track_id"] in inner_va_tids]
+        early_train_samples = build_early_lo_samples(train_rows, set(args.train_dates), frames=args.frames, allowed_track_ids=inner_tr_tids)
+        early_select_samples = build_early_lo_samples(train_rows, set(args.train_dates), frames=args.frames, allowed_track_ids=inner_va_tids)
+    else:
+        # Fixed-schedule training on 100% of train_dates; zero per-epoch validation or early stopping; evaluate test_dates ONCE at end.
+        inner_tr_tids = {s["track_id"] for s in all_train_samples}
+        inner_va_tids = set()
+        inner_tr_wells = {_sample_well_key(s) for s in all_train_samples}
+        inner_va_wells = set()
+        train_samples = all_train_samples
+        select_val_samples = []
+        early_train_samples = build_early_lo_samples(train_rows, set(args.train_dates), frames=args.frames)
+        early_select_samples = []
+
+    early_test_fold_samples = build_early_lo_samples(train_rows, set(args.test_dates), frames=args.frames)
+    split_tracks_meta = {
+        "split_unit": "well",
+        "train_dates": list(args.train_dates),
+        "test_dates": list(args.test_dates),
+        "selection_mode": selection_mode,
+        "internal_val_frac": args.internal_val_frac if selection_mode == "internal_val" else 0.0,
+        "inner_train_wells": sorted(inner_tr_wells),
+        "inner_val_wells": sorted(inner_va_wells),
+        "inner_train_track_ids": sorted(inner_tr_tids),
+        "inner_val_track_ids": sorted(inner_va_tids),
+    }
 
     track_counts = Counter(s["track_id"] for s in train_samples)
     weights = torch.tensor([1.0 / track_counts[s["track_id"]] for s in train_samples], dtype=torch.double)
@@ -337,8 +434,9 @@ def main():
 
     print(
         f"=== V2 START arch={args.arch} input={args.input_mode} frames={args.frames} hor={args.horizon}m "
-        f"anti_lam={args.anti_shortcut_lambda} seed={args.seed} "
-        f"train={len(train_samples)} val={len(val_samples)} probe={len(probe_samples)} early_tr={len(early_train_samples)} ===",
+        f"anti_lam={args.anti_shortcut_lambda} seed={args.seed} sel_mode={selection_mode} "
+        f"train={len(train_samples)} ({len(inner_tr_tids)} trks) inner_val={len(select_val_samples)} ({len(inner_va_tids)} trks) "
+        f"test_fold={len(test_fold_samples)} probe={len(probe_samples)} early_tr={len(early_train_samples)} ===",
         flush=True,
     )
 
@@ -401,64 +499,106 @@ def main():
             anti_sum += float(loss_anti.item())
             steps += 1
         scheduler.step()
-
-        m_val, _ = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", val_samples)
-        m_probe, p_probe = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", probe_samples)
-        m_early, _ = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", early_val_samples)
-
-        val_f1 = m_val["track_balanced"]["macro_f1"] * 100.0
-        val_norm = m_val["track_balanced"]["normal_specificity"] * 100.0
-        val_nod = m_val["track_balanced"]["nodal_recall"] * 100.0
-        val_auc = (m_val["track_balanced"]["roc_auc"] or 0.0) * 100.0
-        probe_rec = float((p_probe >= 0.5).mean()) * 100.0
-        early_auc = (m_early["track_balanced"]["roc_auc"] or 0.0) * 100.0
-
-        by_well = defaultdict(list)
-        for s, pr in zip(probe_samples, p_probe):
-            by_well[s["track_id"].split("/")[-2]].append(pr >= 0.5)
-        well_str = " ".join(f"{w}={np.mean(v)*100:.1f}%" for w, v in sorted(by_well.items()))
         ep_s = time.perf_counter() - t_ep
 
-        rec = {
-            "epoch": epoch,
-            "ce_loss": round(ce_sum / max(1, steps), 5),
-            "anti_loss": round(anti_sum / max(1, steps), 5),
-            "val_macro_f1": round(val_f1, 4),
-            "val_normal_spec": round(val_norm, 4),
-            "val_nodal_rec": round(val_nod, 4),
-            "val_roc_auc": round(val_auc, 4),
-            "probe_210423_dev_rec": round(probe_rec, 4),
-            "probe_by_well": {w: round(float(np.mean(v)) * 100.0, 2) for w, v in sorted(by_well.items())},
-            "early_LO15_80_auc": round(early_auc, 2),
-            "epoch_s": round(ep_s, 1),
-        }
-        history.append(rec)
-        print(
-            f"Ep {epoch:02d} ({ep_s:4.1f}s) ce={rec['ce_loss']:.4f} anti={rec['anti_loss']:.4f} | "
-            f"val_F1={val_f1:6.2f}% (NORM={val_norm:6.2f}% NOD={val_nod:6.2f}% AUC={val_auc:6.2f}%) | "
-            f"probe={probe_rec:6.2f}% [{well_str}] | early_AUC={early_auc:5.1f}%",
-            flush=True,
-        )
-
-        # Selection strictly by val_macro_f1 (zero test or 210423 leakage into checkpoint selection!)
-        if val_f1 > best_score:
-            best_score = val_f1
-            best_epoch = epoch
-            no_improve = 0
-            torch.save({"args": vars(args), "epoch": epoch, "state_dict": model.state_dict()}, out_dir / "best.pt")
+        if selection_mode == "last":
+            # Fixed-schedule training without per-epoch validation: never peek at test_dates inside the loop.
+            rec = {
+                "epoch": epoch,
+                "ce_loss": round(ce_sum / max(1, steps), 5),
+                "anti_loss": round(anti_sum / max(1, steps), 5),
+                "epoch_s": round(ep_s, 1),
+            }
+            history.append(rec)
+            print(
+                f"Ep {epoch:02d}/{args.epochs:02d} ({ep_s:4.1f}s) ce={rec['ce_loss']:.4f} anti={rec['anti_loss']:.4f} [selection_mode=last]",
+                flush=True,
+            )
+            if epoch == args.epochs:
+                best_epoch = epoch
+                torch.save({
+                    "args": vars(args),
+                    "selection_mode": selection_mode,
+                    "split_tracks": split_tracks_meta,
+                    "epoch": epoch,
+                    "state_dict": model.state_dict(),
+                }, out_dir / "best.pt")
         else:
-            no_improve += 1
-            if no_improve >= args.patience:
-                print(f"Early stopping at epoch {epoch} (best={best_epoch}, val_F1={best_score:.4f}%)", flush=True)
-                break
+            # Evaluate strictly on inner_val carved from --train-dates ONLY. NEVER evaluate --test-dates inside the loop!
+            m_val, _ = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", select_val_samples, device=device)
+            m_early, _ = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", early_select_samples, device=device)
+
+            val_f1 = m_val["track_balanced"]["macro_f1"] * 100.0
+            val_norm = m_val["track_balanced"]["normal_specificity"] * 100.0
+            val_nod = m_val["track_balanced"]["nodal_recall"] * 100.0
+            val_auc = (m_val["track_balanced"]["roc_auc"] or 0.0) * 100.0
+            early_auc = (m_early["track_balanced"]["roc_auc"] or 0.0) * 100.0
+
+            rec = {
+                "epoch": epoch,
+                "ce_loss": round(ce_sum / max(1, steps), 5),
+                "anti_loss": round(anti_sum / max(1, steps), 5),
+                "inner_val_macro_f1": round(val_f1, 4),
+                "inner_val_normal_spec": round(val_norm, 4),
+                "inner_val_nodal_rec": round(val_nod, 4),
+                "inner_val_roc_auc": round(val_auc, 4),
+                "early_LO15_80_auc": round(early_auc, 2),
+                "epoch_s": round(ep_s, 1),
+            }
+            print(
+                f"Ep {epoch:02d} ({ep_s:4.1f}s) ce={rec['ce_loss']:.4f} anti={rec['anti_loss']:.4f} | "
+                f"inner_val_F1={val_f1:6.2f}% (NORM={val_norm:6.2f}% NOD={val_nod:6.2f}% AUC={val_auc:6.2f}%) | "
+                f"early_AUC={early_auc:5.1f}%",
+                flush=True,
+            )
+            history.append(rec)
+
+            # Selection strictly by inner_val_macro_f1 (carved from train_dates ONLY: zero test_dates leakage!)
+            if val_f1 > best_score:
+                best_score = val_f1
+                best_epoch = epoch
+                no_improve = 0
+                torch.save({
+                    "args": vars(args),
+                    "selection_mode": selection_mode,
+                    "split_tracks": split_tracks_meta,
+                    "epoch": epoch,
+                    "state_dict": model.state_dict(),
+                }, out_dir / "best.pt")
+            else:
+                no_improve += 1
+                if no_improve >= args.patience:
+                    print(f"Early stopping at epoch {epoch} (best={best_epoch}, inner_val_F1={best_score:.4f}%)", flush=True)
+                    break
 
     summary = {
         "args": vars(args),
+        "selection_mode": selection_mode,
+        "split_tracks": split_tracks_meta,
         "best_epoch": best_epoch,
-        "best_val": history[best_epoch - 1],
+        "best_inner_val": history[best_epoch - 1],
         "history": history,
         "total_s": round(time.perf_counter() - t_total, 1),
     }
+
+    # One-shot evaluation on strictly held-out --test-dates (touched ONCE after training & selection are frozen!)
+    if test_fold_samples:
+        ckpt = torch.load(out_dir / "best.pt", map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["state_dict"])
+        m_ho, _ = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", test_fold_samples, device=device)
+        m_ho_early, _ = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", early_test_fold_samples, device=device)
+        _, p_probe = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", probe_samples, device=device)
+        summary["test_fold_eval"] = {
+            "test_dates": list(args.test_dates),
+            "n": len(test_fold_samples),
+            "macro_f1": round(m_ho["track_balanced"]["macro_f1"] * 100.0, 4),
+            "normal_spec": round(m_ho["track_balanced"]["normal_specificity"] * 100.0, 4),
+            "nodal_rec": round(m_ho["track_balanced"]["nodal_recall"] * 100.0, 4),
+            "roc_auc": round((m_ho["track_balanced"]["roc_auc"] or 0.0) * 100.0, 4),
+            "early_LO15_80_auc": round((m_ho_early["track_balanced"]["roc_auc"] or 0.0) * 100.0, 2),
+            "probe_210423_dev_rec": round(float((p_probe >= 0.5).mean()) * 100.0, 4),
+        }
+        print("=== ONE-SHOT TEST FOLD EVAL ===", json.dumps(summary["test_fold_eval"], indent=2), flush=True)
     if args.eval_test:
         ckpt = torch.load(out_dir / "best.pt", map_location=device, weights_only=False)
         model.load_state_dict(ckpt["state_dict"])

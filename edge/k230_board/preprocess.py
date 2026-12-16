@@ -24,7 +24,7 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_INV_STD = (1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225)
 
 
-def _load_rgb_crop_224(full_path):
+def _load_rgb_crop_224(full_path, preserve_224=False):
     """Read image, resize shorter side to 232, center-crop to 224x224 RGB uint8."""
     if HAS_CV2:
         bgr = cv2.imread(full_path)
@@ -43,6 +43,8 @@ def _load_rgb_crop_224(full_path):
     else:
         raise RuntimeError("板端缺少 cv2 / image 模块")
 
+    if preserve_224 and h == 224 and w == 224:
+        return rgb
     if h <= w:
         new_h = 232
         new_w = int(round(w * 232.0 / h))
@@ -87,7 +89,7 @@ def preprocess_frames(paths, mode="imagenet", base_dir=""):
 
     for idx, p in enumerate(paths):
         full_path = _resolve_path(p, base_dir)
-        crop = _load_rgb_crop_224(full_path)
+        crop = _load_rgb_crop_224(full_path, preserve_224=(mode == "unit01"))
         for c in range(3):
             plane_u8 = crop[:, :, c].copy().reshape((plane_elems,))
             ch = np.array(plane_u8, dtype=FLOAT32) * scale

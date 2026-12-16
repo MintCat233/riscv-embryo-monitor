@@ -19,6 +19,7 @@ import ulab.numpy as np
 import nncase_runtime as nn
 
 from preprocess import preprocess_imagenet, preprocess_unit01
+import continuous_alarm
 
 FLOAT32 = np.float32 if hasattr(np, "float32") else getattr(np, "float")
 CLASSES = ("NORMAL", "NODAL")
@@ -303,6 +304,8 @@ class SplitStreamGruRunner(BaseRunner):
         self._feat_cache = {}
         self._feat_cache_order = []
         self._hidden_states = {}
+        self._consec_dual_counts = {}
+        self._consec_raw_counts = {}
         nn.shrink_memory_pool()
         gc.collect()
 
@@ -385,7 +388,7 @@ class SplitStreamGruRunner(BaseRunner):
         if meta is not None and len(meta) == n_frames:
             dts = [0.0]
             for i in range(1, n_frames):
-                dts.append(float(meta[i][1]))
+                dts.append(float(meta[i][0]))
             return dts
         return [float(req.get("dt_hours", 0.0)) if i == 0 else 0.0 for i in range(n_frames)]
 
@@ -476,7 +479,7 @@ class MultimodalStageRunner(BaseRunner):
       - In-graph Per-Crop Z-Score + Pre-LN visual encoder (`cnn_stage.kmodel`)
       - Strictly causal 5KB well early baseline subtraction (`delta_f = f_ln_t - f_well_early_ln`)
       - Decoupled visual streaming LN-GRU (`gru_temp_head_stream.kmodel`, zero temp/time inputs)
-      - Sharpe-Schoolfield biophysical thermal curve s_env(T, t) + heteroscedastic sigma + Track-2 prototypes
+      - Sharpe-Schoolfield biophysical thermal curve s_env(T, t) + heteroscedastic sigma (single head, no ensemble prototypes)
     """
 
     runner_name = "multimodal_stage"
@@ -492,7 +495,7 @@ class MultimodalStageRunner(BaseRunner):
         self._baseline_cache = {}
         self._feat_cache = {}
         self._feat_cache_order = []
-        self._hidden_states = {}
+        self._streams = {}
         self._ss = spec.get("sharpe_schoolfield") or {
             "r_ref": 0.980266,
             "Ea_eV": 0.967865,
@@ -507,11 +510,13 @@ class MultimodalStageRunner(BaseRunner):
             "c1_stage_per_24h": 1.007776,
             "c2_temp_per_10C": 0.643447,
         }
-        proto_cfg = spec.get("track2_prototypes") or {}
-        self._proto_bin_w = float(proto_cfg.get("bin_width_h", 2.0))
-        self._proto_max_s = float(proto_cfg.get("max_stage_h", 42.0))
-        self._proto_p95 = float(proto_cfg.get("global_p95_cos_dist", 0.04217))
-        self._prototypes = proto_cfg.get("prototypes") or []
+        # The deployed GRU is one seed. Ensemble prototype distances are undefined.
+        rules = spec.get("locked_alert_rules") or {}
+        self._alert_warmup_hpf = float(rules.get("warmup_hpf", 2.0))
+        self._alert_min_consec = int(rules.get("min_consec_frames", 3))
+        self._alert_tau_raw_h = float(rules.get("fixed_raw_tau_h", 2.0))
+        self._alert_tau_dual = 1.0
+        self._continuous_compatible = continuous_alarm.board_pair_matches(spec)
         self._load_baseline_index()
 
     def _load_baseline_index(self):
@@ -549,7 +554,7 @@ class MultimodalStageRunner(BaseRunner):
         self._loaded = False
         self._feat_cache = {}
         self._feat_cache_order = []
-        self._hidden_states = {}
+        self._streams = {}
         nn.shrink_memory_pool()
         gc.collect()
 
@@ -577,7 +582,6 @@ class MultimodalStageRunner(BaseRunner):
                     arr = np.array(vals, dtype=FLOAT32).reshape((self.feat_dim,))
                     self._baseline_cache[key] = arr
                     return arr, key
-        self.log("提示: 未匹配到多模态早帧基线 (track_id={})，回退零基线".format(track_id))
         return np.zeros((self.feat_dim,), dtype=FLOAT32), None
 
     def _extract_feature(self, frame_path, cache_key=None):
@@ -624,97 +628,126 @@ class MultimodalStageRunner(BaseRunner):
 
     def _sigma_at(self, temp_c, s_env):
         sg = self._sigma
-        raw = float(sg["c0"]) + float(sg["c1_stage_per_24h"]) * (s_env / 24.0) + float(sg["c2_temp_per_10C"]) * ((float(temp_c) - 26.0) / 10.0)
+        raw = float(sg["c0"]) + float(sg["c1_stage_per_24h"]) * (s_env / 24.0) + float(sg["c2_temp_per_10C"]) * (abs(float(temp_c) - 26.0) / 10.0)
         softplus = math.log(1.0 + math.exp(raw)) if raw < 20.0 else raw
         return float(sg["sigma_min"]) + softplus
 
-    def _proto_cos_dist(self, z_norm, stage_h):
-        if not self._prototypes:
-            return None
-        n_bins = len(self._prototypes)
-        s_clamped = max(0.0, min(self._proto_max_s - 1e-4, float(stage_h)))
-        b = int(math.floor(s_clamped / self._proto_bin_w))
-        if b < 0:
-            b = 0
-        elif b >= n_bins:
-            b = n_bins - 1
-        proto = self._prototypes[b]
-        dot = 0.0
-        for i in range(self.hidden_dim):
-            dot += float(z_norm[i]) * float(proto[i])
-        d = 1.0 - dot
-        return 0.0 if d < 0.0 else (2.0 if d > 2.0 else d)
-
     def infer(self, req):
-        frame_paths = req["frame_paths"]
-        if not frame_paths:
-            raise ValueError("multimodal_stage 模型缺少输入图像路径")
-        step_mode = req.get("step_mode") or self.spec.get("default_step_mode", "auto")
-        if step_mode == "single_last":
-            use_paths = frame_paths[-1:]
-            frame_keys = (req.get("frame_keys") or [None] * len(frame_paths))[-1:]
-        else:
-            use_paths = frame_paths
-            frame_keys = req.get("frame_keys") or [None] * len(use_paths)
-
-        track_id = req.get("track_id")
+        paths = req["frame_paths"]
+        if not paths:
+            raise ValueError("轨道 B 缺少图像")
+        keys = req.get("frame_keys") or [None] * len(paths)
+        times = req.get("frame_times_s")
+        if times is None:
+            end = float(req["current_time_days"]) * 86400
+            meta = req.get("metadata")
+            if len(paths) == 1:
+                times = [end]
+            elif meta and len(meta) == len(paths):
+                times = [end - float(row[1]) * 3600 for row in meta]
+            else:
+                raise ValueError("多帧推理需要逐帧时间戳")
+        if len(times) != len(paths) or len(keys) != len(paths):
+            raise ValueError("图像与时间戳或缓存键数量不一致")
+        times = [float(t) for t in times]
+        if (req.get("step_mode") or self.spec.get("default_step_mode")) == "single_last":
+            paths, keys, times = paths[-1:], keys[-1:], times[-1:]
+        track = req.get("track_id")
         temp_c = float(req.get("temp_c", self.spec.get("default_temp_c", 28.0)))
-        t_elapsed_h = float(req.get("current_time_days", 0.0)) * 24.0
-        well_ref, matched_well = self._get_well_baseline(track_id, req.get("well_key"))
+        if not 18 <= temp_c <= 36:
+            raise ValueError("水温应在 18 至 36 ℃ 之间")
+        keep = bool(req.get("keep_state", len(paths) == 1)) and bool(track)
+        prev = self._streams.get(track) if keep and not req.get("reset_state") else None
+        last = prev["time"] if prev else None
+        for ts in times:
+            if not math.isfinite(ts) or ts < 0 or (last is not None and ts <= last):
+                raise ValueError("轨道 B 时间戳重复或逆序，重播请重置状态")
+            last = ts
+        # A call is committed only after every frame has succeeded.
+        h = prev["h"] if prev else np.zeros((1, self.hidden_dim), dtype=FLOAT32)
+        consec_raw = prev["raw"] if prev else 0
+        consec_dual = prev["dual"] if prev else 0
+        dense = prev["dense"] if prev else times[0] <= 1
+        last = prev["time"] if prev else None
+        count = prev["count"] if prev else 0
+        well_ref = prev["ref"] if prev else None
+        matched_well = prev["matched"] if prev else None
+        total_pre_ms = total_cnn_ms = total_head_ms = cache_hits = 0
+        if not dense and not prev:
+            well_ref, matched_well = self._get_well_baseline(track, req.get("well_key"))
+            if not matched_well:
+                early = req.get("early_paths") or []
+                if len(early) < 3:
+                    raise ValueError("轨道 B 缺少匹配基线或至少三张早帧")
+                for i, path in enumerate(early):
+                    feat, pm, cm, _ = self._extract_feature(path)
+                    total_pre_ms += pm
+                    total_cnn_ms += cm
+                    well_ref = feat if i == 0 else well_ref + feat
+                well_ref = well_ref / len(early)
+                matched_well = track or "early_frames"
 
-        keep_state = bool(req.get("keep_state", len(use_paths) == 1))
-        if keep_state and track_id and str(track_id) in self._hidden_states:
-            h = self._hidden_states[str(track_id)]
-        else:
-            h = np.zeros((1, self.hidden_dim), dtype=FLOAT32)
-
-        total_pre_ms = 0
-        total_cnn_ms = 0
-        total_head_ms = 0
-        cache_hits = 0
-        s_vis = 0.0
-        s_aux = 0.0
-        z_norm = None
-
-        self.log(
-            "开始多模态解耦流式推理 ({} 帧, T={:.1f}C, baseline={})...".format(
-                len(use_paths), temp_c, matched_well or "zero_fallback"
-            )
-        )
-        for i, fpath in enumerate(use_paths):
-            ckey = frame_keys[i] if i < len(frame_keys) else None
-            if len(use_paths) > 1:
-                self.log("多模态进度 {}/{}: 开始 CNN 特征编码...".format(i + 1, len(use_paths)))
-            feat_ln, p_ms, c_ms, hit = self._extract_feature(fpath, cache_key=ckey)
-            total_pre_ms += p_ms
-            total_cnn_ms += c_ms
-            if hit:
-                cache_hits += 1
-            delta_f = feat_ln - well_ref
-            t_h = _ticks()
-            s_vis, s_aux, z_norm, h = self._step_head(delta_f, h)
-            h_ms = _diff_ms(t_h)
-            total_head_ms += h_ms
-            del delta_f
-            if len(use_paths) > 1:
-                self.log(
-                    "多模态进度 {}/{}: stage_vis={:.2f}h cnn={}ms{} head={}ms".format(
-                        i + 1, len(use_paths), s_vis, c_ms, "(cache)" if hit else "", h_ms
-                    )
-                )
-
-        if keep_state and track_id:
-            self._hidden_states[str(track_id)] = h
-
-        rate = self._sharpe_rate(temp_c)
-        s_env = 1.0 + rate * t_elapsed_h
-        residual_h = s_vis - s_env
-        sigma_h = self._sigma_at(temp_c, s_env)
-        z_score = abs(residual_h) / max(sigma_h, 1e-4)
-        cos_dist = self._proto_cos_dist(z_norm, s_vis) if z_norm is not None else None
-        # Convert anomaly z-score into a standardized 2-logit score [normal_logit, alert_logit] for WebUI compatibility
-        alert_logit = round(z_score - 2.0, 5)
-        normal_logit = round(2.0 - z_score, 5)
+        rate_ss = self._sharpe_rate(temp_c)
+        profile = None
+        if dense and self._continuous_compatible:
+            profile = continuous_alarm.select_profile(
+                "single", temp_c, self.spec.get("continuous_alarm"), rate_ss)
+        if prev and prev["profile"] != profile:
+            raise ValueError("连续监测配置改变，请重置轨迹状态")
+        state = prev["smooth"] if prev else None
+        rate = profile["rate"] if profile else rate_ss
+        first_alarm = None
+        eligible = max_raw = max_dual = 0
+        for i, path in enumerate(paths):
+            ts = times[i]
+            if dense and last is not None and abs(ts - last - 360) > 1:
+                if count < 3:
+                    raise ValueError("早期连续帧不足，请提供单独的早帧基线")
+                dense = False
+                profile, state, rate = None, None, rate_ss
+                consec_raw = consec_dual = 0
+            last = ts
+            feat, pm, cm, hit = self._extract_feature(path, cache_key=keys[i])
+            total_pre_ms += pm
+            total_cnn_ms += cm
+            cache_hits += int(hit)
+            t_elapsed_h = ts / 3600.0
+            if dense and (t_elapsed_h <= 1.5 or count < 3):
+                count += 1
+                well_ref = feat if count == 1 else well_ref + (feat - well_ref) / count
+                matched_well = "causal"
+            start = _ticks()
+            stage, s_aux, _, h = self._step_head(feat - well_ref, h)
+            total_head_ms += _diff_ms(start)
+            s_vis = stage if dense else s_aux
+            s_env = 1.0 + rate * t_elapsed_h
+            residual_h = s_vis - s_env
+            sigma_h = self._sigma_at(temp_c, s_env)
+            z_score = abs(residual_h) / max(sigma_h, 1e-4)
+            if not math.isfinite(z_score):
+                raise ValueError("轨道 B 推理结果无效")
+            dual_score = z_score / 2.5
+            valid = 1.0 + t_elapsed_h >= self._alert_warmup_hpf
+            eligible += int(valid)
+            if valid and profile:
+                state = continuous_alarm.update(profile, state, residual_h)
+                consec_raw, consec_dual = max(state[2], state[3]), 0
+            else:
+                consec_raw = consec_raw + 1 if valid and abs(residual_h) > self._alert_tau_raw_h else 0
+                consec_dual = consec_dual + 1 if valid and dual_score > self._alert_tau_dual else 0
+            max_raw = max(max_raw, consec_raw)
+            max_dual = max(max_dual, consec_dual)
+            fired = (continuous_alarm.triggered(profile, state) if profile else
+                     max(consec_raw, consec_dual) >= self._alert_min_consec)
+            if first_alarm is None and fired:
+                first_alarm = i
+        if keep:
+            self._streams[track] = dict(time=last, h=h, raw=consec_raw, dual=consec_dual,
+                                        dense=dense, count=count, ref=well_ref, matched=matched_well,
+                                        profile=profile, smooth=state)
+        alert_triggered = first_alarm is not None
+        alert_logit = 1.0 if alert_triggered else -1.0
+        normal_logit = -alert_logit
         gc.collect()
         return _build_result(
             self.spec,
@@ -725,21 +758,42 @@ class MultimodalStageRunner(BaseRunner):
             extra={
                 "cnn_ms": total_cnn_ms,
                 "head_ms": total_head_ms,
-                "frames_evaluated": len(use_paths),
+                "frames_evaluated": len(paths),
                 "feature_cache_hits": cache_hits,
                 "matched_well_baseline": matched_well,
                 "multimodal": {
                     "temp_c": round(temp_c, 2),
                     "t_elapsed_h": round(t_elapsed_h, 3),
-                    "rate_sharpe": round(rate, 4),
+                    "rate_sharpe": round(rate_ss, 4),
+                    "reference_rate": round(rate, 6),
+                    "s_env_sharpe_h": round(1.0 + rate_ss * t_elapsed_h, 4),
+                    "postprocessing": profile["source"] if profile else "legacy",
+                    "smoothed_residual_h": state[0] if state else None,
                     "stage_vis_h": round(s_vis, 4),
                     "stage_aux_h": round(s_aux, 4),
                     "stage_env_h": round(s_env, 4),
                     "residual_h": round(residual_h, 4),
                     "sigma_h": round(sigma_h, 4),
                     "z_score": round(z_score, 4),
-                    "proto_cos_dist": round(cos_dist, 5) if cos_dist is not None else None,
-                    "proto_p95": round(self._proto_p95, 5),
+                    "proto_cos_dist": None,
+                    "proto_p95": None,
+                    "dual_score": round(dual_score, 5),
+                    "alert_triggered": alert_triggered,
+                    "alarm_mode": "tempo_stream" if dense else "tempo_sparse",
+                    "prototype_enabled": False,
+                    "matched_well_baseline": matched_well,
+                    "first_alarm_index": first_alarm,
+                    "eligible_frames": eligible,
+                    "max_consec_exceed_raw": max_raw,
+                    "max_consec_exceed_dual": max_dual,
+                    "consec_exceed_dual": consec_dual,
+                    "consec_exceed_raw": consec_raw,
+                    "locked_alert_rule": profile or {
+                        "warmup_hpf": self._alert_warmup_hpf,
+                        "min_consec_frames": self._alert_min_consec,
+                        "tau_raw_val_p95_h": self._alert_tau_raw_h,
+                        "tau_dual_val_p95": self._alert_tau_dual,
+                    },
                 },
             },
         )

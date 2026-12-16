@@ -30,7 +30,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from dual_track import DualTrackEngine
+from dual_track import DualTrackEngine, describe_screening, has_thermal_clock, scope_diagnosis
 from edge_export import load_inputs
 from edge_worker import audit_modules
 from embryo.data import sha256_file
@@ -145,7 +145,7 @@ class NoteRequest(BaseModel):
 
 class DualTrackAnalyzeRequest(BaseModel):
     sample_id: str
-    temp_c: float = 28.0
+    temp_c: float | None = Field(default=None, ge=18., le=36.)
     backend: str = "pytorch"
 
 
@@ -698,6 +698,9 @@ class Workspace:
             "temp_c": temp_val,
             "metadata": args[2][0].tolist() if contract == "gru_dt" else None,
             "frame_urls": frame_urls,
+            "frame_times_s": [float(sample["frames"][i]["relative_time_s"]) for i in indices],
+            "early_urls": [f"/api/early/{sample['id']}/{i}" for i, _ in enumerate(
+                self.multimodal_early_frames.get(sample["track_id"], []))] if "multimodal" in name.lower() else [],
         }
         ev = threading.Event()
         slot = {"event": ev, "response": None}
@@ -730,6 +733,12 @@ class Workspace:
                 "board_load_ms": resp.get("load_ms"),
                 "gc_free_bytes": resp.get("gc_free_bytes"),
             }
+            if "multimodal" in name.lower():
+                mm = resp.get("multimodal") or {}
+                if not isinstance(mm.get("alert_triggered"), bool) or not mm.get("alarm_mode"):
+                    raise RuntimeError("请同步更新板端推理程序与传输脚本，旧版结果缺少判定模式")
+                if (logits[1] >= logits[0]) != mm["alert_triggered"]:
+                    raise RuntimeError("开发板返回的分类与序列报警不一致")
             if resp.get("multimodal"):
                 result_payload["multimodal"] = resp["multimodal"]
             return result_payload
@@ -785,36 +794,24 @@ class Workspace:
         residual_h = float(mm.get("residual_h", s_vis - s_env))
         sigma_h = float(mm.get("sigma_h", 1.2))
         z_score = float(mm.get("z_score", abs(residual_h) / max(sigma_h, 1e-4)))
-        proto_dist = float(mm.get("proto_cos_dist") or 0.0)
-        proto_p95 = float(mm.get("proto_p95") or 0.0)
         rate_ss = float(mm.get("rate_sharpe", 1.0))
         t_el_h = float(mm.get("t_elapsed_h", float(sample["relative_time_s"]) / 3600.0))
         # Estimate linear EAT reference for display parity
         rate_eat = max(0.05, 0.068 * (float(temp_c) - 13.0))
         s_env_eat = 1.0 + rate_eat * t_el_h
 
-        tempo_alert = abs(z_score) > 2.0
+        if not isinstance(mm.get("alert_triggered"), bool):
+            raise RuntimeError("开发板缺少序列判定，请更新板端程序")
+        tempo_alert = mm["alert_triggered"]
         morph_alert = pred_a == "NODAL"
-        if not morph_alert and not tempo_alert:
-            quadrant = "healthy"
-            diag_title = "正常健康发育（K230 实板双轨一致）"
-            diag_action = "板端轨道 A 表型正常，轨道 B 发育进度与当前水温预期一致。"
-        elif morph_alert and not tempo_alert:
-            quadrant = "latent_morph_defect"
-            diag_title = "隐性形态畸形预警（K230 轨道 A 捕获）"
-            diag_action = "板端发育节律未明显异常，但轨道 A 检出 Nodal 表型特征，建议人工复核。"
-        elif not morph_alert and tempo_alert:
-            quadrant = "tempo_or_thermal_alert"
-            diag_title = "早期停育 / 控温失配预警（K230 轨道 B 捕获）"
-            diag_action = "板端表型未见 Nodal 畸形，但视觉发育进度明显偏离水温预期，建议核查温控与胚胎活力。"
-        else:
-            quadrant = "compound_high_risk"
-            diag_title = "高危复合异常（K230 实板双轨共证）"
-            diag_action = "板端同时检出 Nodal 形态畸形与发育节律显著偏离，建议优先隔离复核。"
+        quadrant, diag_title, diag_action = describe_screening(
+            morph_alert, tempo_alert, mm.get("alarm_mode"), mm.get("eligible_frames", 0))
+        if sample.get("dataset_kind") == "multimodal":
+            diag_action += "温度演示样本没有形态标注，轨道 A 仅供参考。"
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        gt_label = ("NORMAL", "NODAL")[int(sample["label"])] if sample.get("label") in (0, 1) else None
-        return {
+        gt_label = ("NORMAL", "NODAL")[int(sample["label"])] if sample.get("dataset_kind") != "multimodal" and sample.get("label") in (0, 1) else None
+        return scope_diagnosis({
             "sample_id": sample["id"],
             "track_id": sample["track_id"],
             "frames_used": len(sample["frames"]),
@@ -837,7 +834,10 @@ class Workspace:
                 "t_elapsed_h": round(t_el_h, 2),
                 "stage_vis_h": round(s_vis, 3),
                 "stage_aux_h": round(s_aux, 3),
-                "s_env_sharpe_h": round(s_env, 3),
+                "s_env_sharpe_h": round(float(mm.get("s_env_sharpe_h", s_env)), 3),
+                "stage_env_h": round(s_env, 3),
+                "reference_rate": mm.get("reference_rate", rate_ss),
+                "postprocessing": mm.get("postprocessing", "legacy"),
                 "s_env_eat_h": round(s_env_eat, 3),
                 "s_env_notemp_h": round(1.0 + t_el_h, 3),
                 "rate_sharpe": round(rate_ss, 4),
@@ -845,9 +845,15 @@ class Workspace:
                 "residual_h": round(residual_h, 3),
                 "sigma_h": round(sigma_h, 3),
                 "z_score": round(z_score, 3),
-                "proto_cos_dist": round(proto_dist, 5),
-                "proto_p95": round(proto_p95, 5),
-                "matched_well_baseline": None,
+                "proto_cos_dist": mm.get("proto_cos_dist"),
+                "proto_p95": mm.get("proto_p95"),
+                "matched_well_baseline": mm.get("matched_well_baseline"),
+                "alert_triggered": tempo_alert,
+                "alarm_mode": mm.get("alarm_mode"),
+                "prototype_enabled": mm.get("prototype_enabled", False),
+                "first_alarm_index": mm.get("first_alarm_index"),
+                "eligible_frames": mm.get("eligible_frames"),
+                "locked_alert_rule": mm.get("locked_alert_rule"),
                 "head_ms": float(res_b.get("board_infer_ms") or 0.0),
             },
             "diagnosis": {
@@ -857,7 +863,7 @@ class Workspace:
                 "title": diag_title,
                 "action": diag_action,
             },
-        }
+        }, sample)
 
     def board_status_snapshot(self, since_seq: int = 0):
         with self.board_lock:
@@ -1007,6 +1013,12 @@ class Workspace:
                                          sample["relative_time_s"]],
                       "score_interpretation": "NORMAL/NODAL class scores, not hatch probability",
                       "elapsed_seconds": time.perf_counter()-started, "results": values}
+            if sample.get("dataset_kind") == "multimodal":
+                result.update(annotation_source="KonDATA temperature demo",
+                              label_definition="demo window, including synthetic arrest",
+                              catalog_sha256=sha256_file(sample_root / "catalog.json"),
+                              time_definition="seconds elapsed from 1 hpf",
+                              score_interpretation="Decision flags only. Read multimodal.alert_triggered.")
             if len(values) == 2:
                 result["absolute_nodal_score_difference"] = abs(values[0]["scores"]["NODAL"]-values[1]["scores"]["NODAL"])
             with self.db() as db:
@@ -1135,9 +1147,10 @@ def create_app(config):
         sample = workspace.samples.get(data.sample_id)
         if sample is None:
             raise HTTPException(400, "Unknown sample")
+        temp_c = data.temp_c if data.temp_c is not None else float(sample.get("temp_c", 28.))
         if data.backend == "k230_board":
             try:
-                return workspace.analyze_dual_track_on_board(sample, temp_c=data.temp_c)
+                return workspace.analyze_dual_track_on_board(sample, temp_c=temp_c)
             except RuntimeError as exc:
                 raise HTTPException(503, str(exc))
             except Exception as exc:
@@ -1149,7 +1162,7 @@ def create_app(config):
                 out = workspace.dual_track.analyze_sample(
                     sample,
                     workspace.sample_root_for(sample),
-                    temp_c=data.temp_c,
+                    temp_c=temp_c,
                     early_frames=workspace.multimodal_early_frames.get(sample["track_id"]),
                 )
                 out["execution_backend"] = "pytorch"
@@ -1157,6 +1170,14 @@ def create_app(config):
                 return out
         except Exception as exc:
             raise HTTPException(500, f"双轨分析失败: {exc}")
+
+    @app.get("/api/early/{sample_id}/{index}")
+    def early_image(sample_id: str, index: int):
+        sample = workspace.samples.get(sample_id)
+        early = workspace.multimodal_early_frames.get(sample["track_id"], []) if sample else []
+        if not 0 <= index < len(early):
+            raise HTTPException(404, "Early image not found")
+        return FileResponse(workspace.sample_root_for(sample) / early[index])
 
     @app.get("/api/image/{sample_id}/{index}")
     def image(sample_id: str, index: int):
@@ -1170,6 +1191,8 @@ def create_app(config):
         authorize(request)
         if data.sample_id not in workspace.samples or data.model not in workspace.manifests:
             raise HTTPException(400, "Unknown sample or model")
+        if "multimodal" in data.model.lower() and not has_thermal_clock(workspace.samples[data.sample_id]):
+            raise HTTPException(400, "样本缺少受精时间锚点，请使用形态筛查或选择温度序列")
         spec = workspace.model_specs[data.model]
         contract = spec["input_contract"]
         if contract not in workspace.samples[data.sample_id].get("available_models", ["single", "gru_dt"]):
