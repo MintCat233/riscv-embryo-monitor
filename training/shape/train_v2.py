@@ -18,7 +18,7 @@ from torchvision.models import (
     convnext_tiny, ConvNeXt_Tiny_Weights,
 )
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.append(str(Path(__file__).resolve().parents[1]))
 from embryo.metrics import grouped_metrics
 from embryo.sampling import build_windows
 
@@ -248,19 +248,19 @@ class RobustPreprocessor(nn.Module):
 
 class BackboneEncoder(nn.Module):
     """Single-frame decoupled encoder (100% compatible with 5KB/frame split caching on K230!)."""
-    def __init__(self, arch: str):
+    def __init__(self, arch: str, pretrained=True):
         super().__init__()
         self.arch = arch
         if arch == "mobilenet_v2":
-            m = mobilenet_v2(weights=MobileNet_V2_Weights.IMAGENET1K_V2)
+            m = mobilenet_v2(weights=MobileNet_V2_Weights.IMAGENET1K_V2 if pretrained else None)
             self.net = m.features
             self.feat_dim = 1280
         elif arch == "resnet18":
-            m = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1)
+            m = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1 if pretrained else None)
             self.net = nn.Sequential(m.conv1, m.bn1, m.relu, m.maxpool, m.layer1, m.layer2, m.layer3, m.layer4)
             self.feat_dim = 512
         elif arch == "convnext_tiny":
-            m = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1)
+            m = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None)
             self.net = m.features
             self.norm = nn.LayerNorm(768)
             self.feat_dim = 768
@@ -275,12 +275,12 @@ class BackboneEncoder(nn.Module):
 
 
 class DecoupledEmbryoNetV2(nn.Module):
-    def __init__(self, arch="mobilenet_v2", input_mode="zscore", hidden_dim=64, dropout=0.3):
+    def __init__(self, arch="mobilenet_v2", input_mode="zscore", hidden_dim=64, dropout=0.3, pretrained=True):
         super().__init__()
         self.arch = arch
         self.input_mode = input_mode
         self.pre = RobustPreprocessor(input_mode)
-        self.encoder = BackboneEncoder(arch)
+        self.encoder = BackboneEncoder(arch, pretrained=pretrained)
         self.feat_drop = nn.Dropout(dropout)
         self.gru = nn.GRU(self.encoder.feat_dim + 3, hidden_dim, batch_first=True, bidirectional=False)
         self.head_drop = nn.Dropout(dropout)
@@ -310,12 +310,16 @@ def evaluate(model, pixels_path, samples, device="cuda", batch_size=128):
     for imgs, meta, _, _, idxs in dl:
         imgs = imgs.to(device, non_blocking=True)
         meta = meta.to(device, non_blocking=True)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=torch.device(device).type=="cuda"):
             logits = model(imgs, meta)
         probs[idxs.numpy()] = torch.softmax(logits.float(), dim=-1)[:, 1].cpu().numpy()
     labels = [s["label"] for s in samples]
     tracks = [s["track_id"] for s in samples]
     return grouped_metrics(labels, probs, tracks), probs
+
+
+CACHE = Path(os.environ.get("MEDAKA_A_CACHE", Path(__file__).resolve().parents[2] / "data/shape"))
+MANIFEST = Path(os.environ.get("MEDAKA_A_CONFIG", Path(__file__).resolve().parents[1] / "sampling.json"))
 
 
 def main():
@@ -354,7 +358,9 @@ def main():
         help="Embryo-level validation fraction carved strictly from --train-dates when selection_mode='internal_val'.",
     )
     p.add_argument("--out", required=True)
+    p.add_argument("--device", choices=["cpu","cuda"], default=None)
     p.add_argument("--eval-test", action="store_true")
+    p.add_argument("--defer-test", action="store_true", help="Leave outer evaluation to the locked streaming head")
     args = p.parse_args()
 
     selection_mode = args.selection_mode
@@ -364,9 +370,9 @@ def main():
     set_seed(args.seed)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
+    device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")))
 
-    cfg = json.loads((Path(__file__).resolve().parents[1] / "sampling.json").read_text())["config"]
+    cfg = json.loads(MANIFEST.read_text())["config"]
     cfg["train_dates"] = args.train_dates
     cfg["validation_dates"] = args.test_dates
     cfg["frames"] = args.frames
@@ -374,13 +380,13 @@ def main():
     if args.frames > cfg.get("max_compare_frames", 16):
         cfg["max_compare_frames"] = args.frames
 
-    train_rows = json.loads(Path(Path(__file__).resolve().parents[2] / "data/shape/train_pixels/rows.json").read_text())
+    train_rows = json.loads((CACHE / "train_pixels/rows.json").read_text())
     dev_samples, _ = build_windows(train_rows, cfg)
     all_train_samples = [s for s in dev_samples if s["split"] == "train"]
     test_fold_samples = [s for s in dev_samples if s["split"] == "validation"]
 
     cfg_probe = dict(cfg, train_dates=args.train_dates, validation_dates=["210423"])
-    probe_all, _ = build_windows(train_rows, cfg_probe)
+    probe_all = [] if args.defer_test else build_windows(train_rows, cfg_probe)[0]
     probe_samples = [s for s in probe_all if s["split"] == "validation"]
 
     if selection_mode == "internal_val":
@@ -429,8 +435,8 @@ def main():
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
-    train_ds = WindowDataset(Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", train_samples)
-    early_train_ds = WindowDataset(Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", early_train_samples)
+    train_ds = WindowDataset(CACHE / "train_pixels/pixels.npy", train_samples)
+    early_train_ds = WindowDataset(CACHE / "train_pixels/pixels.npy", early_train_samples)
 
     print(
         f"=== V2 START arch={args.arch} input={args.input_mode} frames={args.frames} hor={args.horizon}m "
@@ -467,7 +473,7 @@ def main():
             fi = fi.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
 
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=torch.device(device).type=="cuda"):
                 logits = model(imgs, meta)
                 per_loss = F.cross_entropy(logits, y, label_smoothing=args.label_smoothing, reduction="none")
                 if args.early_downweight:
@@ -525,8 +531,8 @@ def main():
                 }, out_dir / "best.pt")
         else:
             # Evaluate strictly on inner_val carved from --train-dates ONLY. NEVER evaluate --test-dates inside the loop!
-            m_val, _ = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", select_val_samples, device=device)
-            m_early, _ = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", early_select_samples, device=device)
+            m_val, _ = evaluate(model, CACHE / "train_pixels/pixels.npy", select_val_samples, device=device)
+            m_early, _ = evaluate(model, CACHE / "train_pixels/pixels.npy", early_select_samples, device=device)
 
             val_f1 = m_val["track_balanced"]["macro_f1"] * 100.0
             val_norm = m_val["track_balanced"]["normal_specificity"] * 100.0
@@ -582,12 +588,12 @@ def main():
     }
 
     # One-shot evaluation on strictly held-out --test-dates (touched ONCE after training & selection are frozen!)
-    if test_fold_samples:
+    if test_fold_samples and not args.defer_test:
         ckpt = torch.load(out_dir / "best.pt", map_location=device, weights_only=False)
         model.load_state_dict(ckpt["state_dict"])
-        m_ho, _ = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", test_fold_samples, device=device)
-        m_ho_early, _ = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", early_test_fold_samples, device=device)
-        _, p_probe = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", probe_samples, device=device)
+        m_ho, _ = evaluate(model, CACHE / "train_pixels/pixels.npy", test_fold_samples, device=device)
+        m_ho_early, _ = evaluate(model, CACHE / "train_pixels/pixels.npy", early_test_fold_samples, device=device)
+        _, p_probe = evaluate(model, CACHE / "train_pixels/pixels.npy", probe_samples, device=device)
         summary["test_fold_eval"] = {
             "test_dates": list(args.test_dates),
             "n": len(test_fold_samples),
@@ -602,9 +608,9 @@ def main():
     if args.eval_test:
         ckpt = torch.load(out_dir / "best.pt", map_location=device, weights_only=False)
         model.load_state_dict(ckpt["state_dict"])
-        test_rows = json.loads(Path(Path(__file__).resolve().parents[2] / "data/shape/test_pixels/rows.json").read_text())
+        test_rows = json.loads((CACHE / "test_pixels/rows.json").read_text())
         test_samples, _ = build_windows(test_rows, cfg, external_split="test")
-        m_test, p_test = evaluate(model, Path(__file__).resolve().parents[2] / "data/shape/test_pixels/pixels.npy", test_samples)
+        m_test, p_test = evaluate(model, CACHE / "test_pixels/pixels.npy", test_samples)
         ix_210423 = [i for i, s in enumerate(test_samples) if s["experiment"].startswith("210423")]
         by_exp = defaultdict(list)
         for i, s in enumerate(test_samples):

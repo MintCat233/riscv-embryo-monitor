@@ -1,3 +1,4 @@
+import os
 import argparse
 import json
 import random
@@ -13,7 +14,7 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, WeightedRandomSampler
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.append(str(Path(__file__).resolve().parents[1]))
 from embryo.metrics import grouped_metrics
 from embryo.sampling import build_windows
 from train_v2 import (
@@ -21,9 +22,14 @@ from train_v2 import (
 )
 
 
+CACHE = Path(os.environ.get("MEDAKA_A_CACHE", Path(__file__).resolve().parents[2] / "data/shape"))
+MANIFEST = Path(os.environ.get("MEDAKA_A_CONFIG", Path(__file__).resolve().parents[1] / "sampling.json"))
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--teacher-ckpt", required=True)
+    p.add_argument("--shared-fold", action="store_true")
     p.add_argument("--student-arch", default="mobilenet_v2")
     p.add_argument("--epochs", type=int, default=8)
     p.add_argument("--batch-size", type=int, default=64)
@@ -35,25 +41,44 @@ def main():
     p.add_argument("--temp", type=float, default=2.0)
     p.add_argument("--seed", type=int, default=20261202)
     p.add_argument("--out", required=True)
+    p.add_argument("--device", choices=["cpu","cuda"], default=None)
     args = p.parse_args()
 
     set_seed(args.seed)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    device = torch.device("cuda")
+    device = torch.device(args.device or "cuda")
 
-    cfg = json.loads((Path(__file__).resolve().parents[1] / "sampling.json").read_text())["config"]
-    train_rows = json.loads(Path(Path(__file__).resolve().parents[2] / "data/shape/train_pixels/rows.json").read_text())
+    cfg = json.loads(MANIFEST.read_text())["config"]
+    train_rows = json.loads((CACHE / "train_pixels/rows.json").read_text())
+    t_ckpt = torch.load(args.teacher_ckpt, map_location="cpu", weights_only=True)
+    meta = t_ckpt.get("split_tracks") if args.shared_fold else None
+    if args.shared_fold:
+        if (not meta or meta["split_unit"] != "well" or meta["selection_mode"] != "internal_val"
+                or t_ckpt["args"]["arch"] != "convnext_tiny" or t_ckpt["args"]["input_mode"] != "zscore"):
+            raise ValueError("Expected the matching whole-well ConvNeXt teacher")
+        cfg.update(train_dates=meta["train_dates"], validation_dates=meta["test_dates"])
     dev_samples, _ = build_windows(train_rows, cfg)
-    train_samples = [s for s in dev_samples if s["split"] == "train"]
-    val_samples = [s for s in dev_samples if s["split"] == "validation"]
-    probe_samples = [s for s in build_windows(train_rows, dict(cfg, validation_dates=["210423"]))[0] if s["split"] == "validation"]
-    early_train_samples = build_early_lo_samples(train_rows, {"210519", "210529"}, frames=4)
-    early_val_samples = build_early_lo_samples(train_rows, {"210531"}, frames=4)
-
-    # Load frozen ConvNeXt-Tiny teacher
-    t_ckpt = torch.load(args.teacher_ckpt, map_location=device, weights_only=False)
-    teacher = DecoupledEmbryoNetV2(arch=t_ckpt["args"]["arch"], input_mode=t_ckpt["args"]["input_mode"]).to(device)
+    pool = [s for s in dev_samples if s["split"] == "train"]
+    if meta:
+        from train_v2 import split_wells_stratified
+        split = split_wells_stratified(pool, meta["internal_val_frac"], t_ckpt["args"]["seed"])
+        fields = ("inner_train_track_ids", "inner_val_track_ids", "inner_train_wells", "inner_val_wells")
+        if any(sorted(v) != meta[k] for k, v in zip(fields, split)):
+            raise ValueError("Student and teacher partition mismatch")
+        tr, va = split[:2]
+        train_samples = [s for s in pool if s["track_id"] in tr]
+        val_samples = [s for s in pool if s["track_id"] in va]
+        early_train_samples = build_early_lo_samples(train_rows, set(cfg["train_dates"]), 4, tr)
+        early_val_samples = build_early_lo_samples(train_rows, set(cfg["train_dates"]), 4, va)
+    else:
+        train_samples = pool
+        val_samples = [s for s in dev_samples if s["split"] == "validation"]
+        early_train_samples = build_early_lo_samples(train_rows, set(cfg["train_dates"]), 4)
+        early_val_samples = build_early_lo_samples(train_rows, set(cfg["validation_dates"]), 4)
+    probe_samples = [] if meta else [s for s in build_windows(train_rows, dict(cfg, validation_dates=["210423"]))[0]
+                                     if s["split"] == "validation"]
+    teacher = DecoupledEmbryoNetV2(arch=t_ckpt["args"]["arch"], input_mode=t_ckpt["args"]["input_mode"], pretrained=False).to(device)
     teacher.load_state_dict(t_ckpt["state_dict"])
     teacher.eval()
     for param in teacher.parameters():
@@ -73,8 +98,8 @@ def main():
 
     track_counts = Counter(s["track_id"] for s in train_samples)
     weights = torch.tensor([1.0 / track_counts[s["track_id"]] for s in train_samples], dtype=torch.double)
-    train_ds = WindowDataset(Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", train_samples)
-    early_train_ds = WindowDataset(Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", early_train_samples)
+    train_ds = WindowDataset(CACHE / "train_pixels/pixels.npy", train_samples)
+    early_train_ds = WindowDataset(CACHE / "train_pixels/pixels.npy", early_train_samples)
 
     print(f"=== DISTILL START teacher={t_ckpt['args']['arch']} -> student={args.student_arch} epochs={args.epochs} ===", flush=True)
     best_f1, best_ep = -1.0, 0
@@ -91,21 +116,21 @@ def main():
 
         student.train(); feat_proj.train()
         ce_s, kd_s, ft_s, steps = 0.0, 0.0, 0.0, 0
-        for imgs, meta, y, _, _ in train_dl:
+        for imgs, batch_meta, y, _, _ in train_dl:
             imgs = imgs.to(device, non_blocking=True)
-            meta = meta.to(device, non_blocking=True)
+            batch_meta = batch_meta.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
 
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=torch.device(device).type=="cuda"):
                 # Shared augmented normalized tensor for both student and teacher!
                 x_aug = student.pre(imgs, training=True)
                 B, T = imgs.shape[0], imgs.shape[1]
                 s_feats = student.encoder(x_aug).view(B, T, -1)
-                s_logits = student.forward_head(s_feats, meta)
+                s_logits = student.forward_head(s_feats, batch_meta)
                 with torch.no_grad():
                     t_feats = teacher.encoder(x_aug).view(B, T, -1)
-                    t_logits = teacher.forward_head(t_feats, meta)
+                    t_logits = teacher.forward_head(t_feats, batch_meta)
 
                 loss_ce = F.cross_entropy(s_logits, y, label_smoothing=0.05)
                 T_kd = args.temp
@@ -137,15 +162,15 @@ def main():
             ce_s += float(loss_ce.item()); kd_s += float(loss_kd.item()); ft_s += float(loss_feat.item()); steps += 1
         scheduler.step()
 
-        m_val, _ = evaluate(student, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", val_samples)
-        m_probe, p_probe = evaluate(student, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", probe_samples)
-        m_early, _ = evaluate(student, Path(__file__).resolve().parents[2] / "data/shape/train_pixels/pixels.npy", early_val_samples)
+        m_val, _ = evaluate(student, CACHE / "train_pixels/pixels.npy", val_samples, device=device)
+        p_probe = evaluate(student, CACHE / "train_pixels/pixels.npy", probe_samples, device=device)[1] if probe_samples else []
+        m_early, _ = evaluate(student, CACHE / "train_pixels/pixels.npy", early_val_samples, device=device)
 
         val_f1 = m_val["track_balanced"]["macro_f1"] * 100.0
         val_norm = m_val["track_balanced"]["normal_specificity"] * 100.0
         val_nod = m_val["track_balanced"]["nodal_recall"] * 100.0
         val_auc = (m_val["track_balanced"]["roc_auc"] or 0.0) * 100.0
-        probe_rec = float((p_probe >= 0.5).mean()) * 100.0
+        probe_rec = float((p_probe >= 0.5).mean()) * 100.0 if probe_samples else None
         early_auc = (m_early["track_balanced"]["roc_auc"] or 0.0) * 100.0
         by_well = defaultdict(list)
         for s, pr in zip(probe_samples, p_probe):
@@ -158,7 +183,7 @@ def main():
             "ce_loss": round(ce_s / steps, 5), "kd_loss": round(kd_s / steps, 5), "feat_loss": round(ft_s / steps, 5),
             "val_macro_f1": round(val_f1, 4), "val_normal_spec": round(val_norm, 4),
             "val_nodal_rec": round(val_nod, 4), "val_roc_auc": round(val_auc, 4),
-            "probe_210423_dev_rec": round(probe_rec, 4),
+            "probe_210423_dev_rec": round(probe_rec, 4) if probe_samples else None,
             "probe_by_well": {w: round(float(np.mean(v)) * 100.0, 2) for w, v in sorted(by_well.items())},
             "early_LO15_80_auc": round(early_auc, 2), "epoch_s": round(ep_s, 1),
         }
@@ -166,17 +191,17 @@ def main():
         print(
             f"Ep {epoch:02d} ({ep_s:4.1f}s) ce={rec['ce_loss']:.4f} kd={rec['kd_loss']:.4f} ft={rec['feat_loss']:.4f} | "
             f"val_F1={val_f1:6.2f}% (NORM={val_norm:6.2f}% NOD={val_nod:6.2f}% AUC={val_auc:6.2f}%) | "
-            f"probe={probe_rec:6.2f}% [{well_str}] | early_AUC={early_auc:5.1f}%",
+            f"early_AUC={early_auc:5.1f}%",
             flush=True,
         )
         if val_f1 > best_f1:
             best_f1, best_ep = val_f1, epoch
             torch.save({
                 "args": {"arch": args.student_arch, "input_mode": "zscore", "frames": 4, "horizon": 120, "distilled_from": t_ckpt["args"]["arch"]},
-                "epoch": epoch, "state_dict": student.state_dict()
+                "epoch": epoch, "split_tracks": meta, "state_dict": student.state_dict()
             }, out_dir / "best.pt")
 
-    summary = {"args": vars(args), "best_epoch": best_ep, "best_val": history[best_ep - 1], "history": history, "total_s": round(time.perf_counter() - t0, 1)}
+    summary = {"args": vars(args), "split_tracks": meta, "best_epoch": best_ep, "best_val": history[best_ep - 1], "history": history, "total_s": round(time.perf_counter() - t0, 1)}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(f"DISTILL DONE in {summary['total_s']}s (best ep={best_ep}, val_F1={best_f1:.4f}%)", flush=True)
 

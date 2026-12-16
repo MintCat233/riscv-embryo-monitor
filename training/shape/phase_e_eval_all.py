@@ -14,7 +14,7 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset, DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.append(str(Path(__file__).resolve().parents[1]))
 from embryo.metrics import grouped_metrics
 from embryo.sampling import build_windows
 from train_v2 import DecoupledEmbryoNetV2, set_seed
@@ -169,7 +169,7 @@ def eval_streaming_seqs(model, feats_t, seqs, filter_keys, temperature=1.0):
 def train_streaming_head(feats_tr_t, train_rows, train_dates, eval_dates, eval_keys, probe_keys,
                          use_ln=True, anti_lambda=0.5, epochs=25, seed=20261202,
                          selection_mode="val_dates", train_keys=None,
-                         inner_train_track_ids=None, inner_val_track_ids=None):
+                         inner_train_track_ids=None, inner_val_track_ids=None, select_only=False):
     """
     Train Causal LayerNorm-StreamingGRU head.
       - selection_mode='shared_internal_val': Strictly leak-free LODO mode. Reuses the EXACT SAME
@@ -272,6 +272,11 @@ def train_streaming_head(feats_tr_t, train_rows, train_dates, eval_dates, eval_k
         T_cal = fit_temperature(sl, sy)
     else:
         T_cal = 1.0
+
+    if select_only:
+        if selection_mode != "shared_internal_val" or not math.isfinite(T_cal) or T_cal <= 0:
+            raise ValueError("Internal validation and finite calibration are required")
+        return best_state, T_cal, best_f1
 
     # One-shot evaluation on outer_va_seqs (held-out fold in LODO, or dev-val in non-LODO)
     mv, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, outer_va_seqs, eval_keys)

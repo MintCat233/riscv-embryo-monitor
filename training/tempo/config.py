@@ -101,6 +101,7 @@ class ExperimentConfig:
     seed: int = 20261203
     num_stage_bins: int = 16
     val_frac: float = 0.20
+    reserve_audit: bool = False  # identical checkpoint selection for control experiments
     paired_study: bool = False  # opt-in, never changes deployed inference
 
     def to_dict(self) -> dict:

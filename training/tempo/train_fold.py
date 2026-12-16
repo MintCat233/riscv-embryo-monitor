@@ -632,7 +632,7 @@ def run_single_fold(
     if cfg.paired_study and (cfg.head_type != "causal_ln_gru" or cfg.rate_source != "literature"
                              or cfg.thermal_branch != "sharpe_schoolfield"):
         raise ValueError("Paired study requires the decoupled temporal head and literature-rate SS branch")
-    selection = paired.selection_tracks(groups, test_temp, members) if cfg.paired_study else groups[1]
+    selection = paired.selection_tracks(groups, test_temp, members) if (cfg.paired_study or cfg.reserve_audit) else groups[1]
     teacher, teacher_sha = teacher_input(cfg, teacher_fold_dir, test_temp, data_fp, members)
     expected_sig = build_protocol_signature(cfg, test_temp, data_fp, members, teacher_sha)
     if result_path.exists():
@@ -787,7 +787,7 @@ def run_single_fold(
     print(f"  [CONTINUOUS] {alarm['status']} {alarm['profile']} {alarm['audit_warnings']}", flush=True)
 
     prepared = None
-    if cfg.paired_study:
+    if cfg.paired_study or cfg.reserve_audit:
         if (sorted(alarm["fit_ids"]) != members["selection"]
                 or sorted(alarm["audit_ids"]) != members["audit"]):
             raise RuntimeError("Validation membership changed during alarm calibration")
@@ -998,6 +998,7 @@ def parse_args():
     p.add_argument("--unfreeze-from", type=int, default=None)
     p.add_argument("--teacher-source", type=str, default=None)
     p.add_argument("--no-bf16", action="store_true")
+    p.add_argument("--reserve-audit", action="store_true")
     p.add_argument("--paired-study", action="store_true",
                    help="Reserve audit embryos and compare two temporal losses and two prototype banks")
     return p.parse_args()
@@ -1006,6 +1007,7 @@ def parse_args():
 def main():
     args = parse_args()
     cfg = get_ablation_presets()[args.preset]
+    cfg.reserve_audit = args.reserve_audit
     cfg.paired_study = args.paired_study
     if args.cnn_epochs is not None:
         cfg.cnn_epochs = args.cnn_epochs
