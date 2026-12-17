@@ -18,7 +18,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from embryo.metrics import grouped_metrics
 from embryo.sampling import build_windows
 from train_v2 import (
-    DecoupledEmbryoNetV2, WindowDataset, build_early_lo_samples, evaluate, set_seed
+    DecoupledEmbryoNetV2, WindowDataset, _safe_loader_kwargs, build_early_lo_samples, evaluate, set_seed
 )
 
 
@@ -32,6 +32,7 @@ def main():
     p.add_argument("--shared-fold", action="store_true")
     p.add_argument("--student-arch", default="mobilenet_v2")
     p.add_argument("--epochs", type=int, default=8)
+    p.add_argument("--patience", type=int, default=4)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--lr-cnn", type=float, default=1.5e-4)
     p.add_argument("--lr-head", type=float, default=1e-3)
@@ -102,7 +103,7 @@ def main():
     early_train_ds = WindowDataset(CACHE / "train_pixels/pixels.npy", early_train_samples)
 
     print(f"=== DISTILL START teacher={t_ckpt['args']['arch']} -> student={args.student_arch} epochs={args.epochs} ===", flush=True)
-    best_f1, best_ep = -1.0, 0
+    best_f1, best_ep, no_improve = -1.0, 0, 0
     history = []
     t0 = time.perf_counter()
 
@@ -110,8 +111,15 @@ def main():
         t_ep = time.perf_counter()
         gen = torch.Generator().manual_seed(args.seed + epoch * 997)
         sampler = WeightedRandomSampler(weights, num_samples=len(train_samples), replacement=True, generator=gen)
-        train_dl = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=8, pin_memory=True, drop_last=True)
-        early_dl = DataLoader(early_train_ds, batch_size=max(16, args.batch_size // 4), shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
+        train_dl = DataLoader(
+            train_ds, batch_size=args.batch_size, sampler=sampler, drop_last=True,
+            **_safe_loader_kwargs(4, args.batch_size, max_workers=8),
+        )
+        early_bs = max(16, args.batch_size // 4)
+        early_dl = DataLoader(
+            early_train_ds, batch_size=early_bs, shuffle=True, drop_last=True,
+            **_safe_loader_kwargs(4, early_bs, max_workers=4),
+        )
         early_iter = iter(early_dl)
 
         student.train(); feat_proj.train()
@@ -195,13 +203,28 @@ def main():
             flush=True,
         )
         if val_f1 > best_f1:
-            best_f1, best_ep = val_f1, epoch
+            best_f1, best_ep, no_improve = val_f1, epoch, 0
             torch.save({
                 "args": {"arch": args.student_arch, "input_mode": "zscore", "frames": 4, "horizon": 120, "distilled_from": t_ckpt["args"]["arch"]},
                 "epoch": epoch, "split_tracks": meta, "state_dict": student.state_dict()
             }, out_dir / "best.pt")
+        else:
+            no_improve += 1
+            if args.patience > 0 and no_improve >= args.patience:
+                print(f"Early stopping student at epoch {epoch} (best={best_ep}, val_F1={best_f1:.4f}%)", flush=True)
+                break
 
-    summary = {"args": vars(args), "split_tracks": meta, "best_epoch": best_ep, "best_val": history[best_ep - 1], "history": history, "total_s": round(time.perf_counter() - t0, 1)}
+    summary = {
+        "args": vars(args),
+        "dt_quant_s": 5.0,
+        "train_supervised_key_count": len({(s["track_id"], int(s["frame_index"])) for s in train_samples}),
+        "val_supervised_key_count": len({(s["track_id"], int(s["frame_index"])) for s in val_samples}),
+        "split_tracks": meta,
+        "best_epoch": best_ep,
+        "best_val": history[best_ep - 1],
+        "history": history,
+        "total_s": round(time.perf_counter() - t0, 1),
+    }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(f"DISTILL DONE in {summary['total_s']}s (best ep={best_ep}, val_F1={best_f1:.4f}%)", flush=True)
 

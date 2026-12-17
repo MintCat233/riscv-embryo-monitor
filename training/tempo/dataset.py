@@ -9,6 +9,7 @@ Supports the unified PRO 6000 cache format:
                              row_idx, pix_mean, pix_std, orig_w, orig_h [, npy_file])
 """
 import csv
+import math
 import random
 from collections import defaultdict
 from dataclasses import dataclass
@@ -44,8 +45,8 @@ class EmbryoTrack:
     well_xy: str
     hpf_init: float
     lo: np.ndarray              # [L] int64
-    hpf: np.ndarray             # [L] float32
-    t_elapsed_h: np.ndarray     # [L] float32
+    hpf: np.ndarray             # [L] float64
+    t_elapsed_h: np.ndarray     # [L] float64
     global_indices: np.ndarray  # [L] int64
     npy_key: str
     row_indices: np.ndarray     # [L] int64
@@ -149,8 +150,8 @@ class MedakaMultimodalCache:
 
         for eid in sorted(by_embryo.keys()):
             seq = sorted(by_embryo[eid], key=lambda x: (x.lo, x.hpf))
-            hpf_arr = np.array([x.hpf for x in seq], dtype=np.float32)
-            te_arr = np.array([x.t_elapsed_h for x in seq], dtype=np.float32)
+            hpf_arr = np.array([x.hpf for x in seq], dtype=np.float64)
+            te_arr = np.array([x.t_elapsed_h for x in seq], dtype=np.float64)
             lo_arr = np.array([x.lo for x in seq], dtype=np.int64)
             g_arr = np.array([x.global_idx for x in seq], dtype=np.int64)
             r_arr = np.array([x.row_idx for x in seq], dtype=np.int64)
@@ -208,9 +209,10 @@ class MedakaMultimodalCache:
         seed: int = 20261203,
     ) -> Tuple[List[EmbryoTrack], List[EmbryoTrack], List[EmbryoTrack]]:
         """
-        Strictly leak-free Leave-One-Temperature-Out split:
+        Strictly leak-free Leave-One-Temperature-Out split with FOV-level (`dataset_name/well_xy`) isolation:
           - test_tracks: ALL embryos at test_temp
-          - train_tracks / val_tracks: embryo-level split within each remaining temperature.
+          - train_tracks / val_tracks: whole-FOV (`dataset_name/well_xy`) split within each remaining
+            temperature so zero microscope fields of view are shared between train and val (selection/audit).
         """
         test_tracks: List[EmbryoTrack] = []
         train_tracks: List[EmbryoTrack] = []
@@ -218,17 +220,31 @@ class MedakaMultimodalCache:
 
         found_test = False
         for t in self.available_temps:
-            t_tracks = list(self.tracks_by_temp[t])
+            t_tracks = sorted(self.tracks_by_temp[t], key=lambda tr: tr.embryo_id)
             if abs(t - test_temp) < 1e-4:
                 test_tracks.extend(t_tracks)
                 found_test = True
             else:
+                by_fov: Dict[str, List[EmbryoTrack]] = defaultdict(list)
+                for tr in t_tracks:
+                    fov_key = f"{tr.dataset_name}/{tr.well_xy}"
+                    by_fov[fov_key].append(tr)
+                fov_keys = sorted(by_fov.keys())
+                if len(fov_keys) < 3:
+                    raise ValueError(
+                        f"Need at least 3 distinct well_xy FOVs at {t} C for leak-free "
+                        f"train/selection/audit split, got {len(fov_keys)}"
+                    )
                 rng = random.Random(seed + int(round(t * 100)))
-                rng.shuffle(t_tracks)
-                n_val = max(2, int(round(val_frac * len(t_tracks))))
-                n_val = min(n_val, max(1, len(t_tracks) - 2))
-                val_tracks.extend(t_tracks[:n_val])
-                train_tracks.extend(t_tracks[n_val:])
+                rng.shuffle(fov_keys)
+                n_val_fov = max(2, int(round(val_frac * len(fov_keys))))
+                n_val_fov = min(n_val_fov, len(fov_keys) - 1)
+                val_fovs = set(fov_keys[:n_val_fov])
+                for fk in sorted(fov_keys):
+                    if fk in val_fovs:
+                        val_tracks.extend(by_fov[fk])
+                    else:
+                        train_tracks.extend(by_fov[fk])
 
         if not found_test or not test_tracks:
             raise ValueError(f"Requested test_temp={test_temp} not found in available_temps={self.available_temps}")
@@ -302,7 +318,11 @@ class StageUniformFrameSampler:
         te_out = np.empty(batch_size, dtype=np.float32)
 
         n_t = len(self.temps)
-        temp_choices = [self.temps[i % n_t] for i in range(batch_size)]
+        full_reps, rem = divmod(batch_size, n_t)
+        temp_choices = self.temps * full_reps
+        if rem > 0:
+            rem_idx = self.rng.choice(n_t, size=rem, replace=False)
+            temp_choices.extend(self.temps[int(k)] for k in rem_idx)
         self.rng.shuffle(temp_choices)
 
         for i, t in enumerate(temp_choices):
@@ -330,17 +350,23 @@ def sample_sequence_batch(
     warp_alpha_max: float = 2.2,
     stage_uniform: bool = True,
     feat_noise_std: float = 0.03,
+    clock_mode: str = "physical_monotonic",
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Sample [B, seq_len, D] feature sequences and aligned targets for temporal head training.
 
     Anti-Step-Counting Tempo Warping (anti_step_warp=True):
       - 30% stage-uniform random-offset contiguous clips
-      - 35% random-rate tempo warping alpha ~ U(0.4, 2.2) + random start offset
+      - 35% random-rate tempo warping alpha ~ U(min_a, max_a) + bounded start (zero end-clipping!)
       - 25% simulated freeze/arrest after random onset (teaches GRU frozen visuals -> frozen stage)
-      - 10% piecewise speed-change / late-entry ramp
+      - 10% piecewise speed-change / late-entry ramp (bounded within trajectory length)
     When anti_step_warp=False (ablation):
-      - Always contiguous alpha=1.0 clips starting near frame 0 (step index correlates with stage).
+      - Contiguous alpha=1.0 clips with uniform random start across the full trajectory [0, L - seq_len].
+
+    clock_mode:
+      - 'physical_monotonic' (default): t_seq advances along the physical observation clock
+        (t_el[st] + k * dt_step), matching stress-test replay semantics where time advances during arrest.
+      - 'resampled_index': legacy index-matched t_el[idxs] (for diagnostic comparison only).
 
     Returns:
       X: [B, seq_len, D] float32 (visual delta_f or f_ln)
@@ -348,6 +374,8 @@ def sample_sequence_batch(
       T_seq: [B, seq_len] float32 (temperature C, ONLY used by early_concat_shortcut ablation)
       t_seq: [B, seq_len] float32 (physical elapsed hours, ONLY used by early_concat_shortcut ablation)
     """
+    if clock_mode not in ("physical_monotonic", "resampled_index"):
+        raise ValueError(f"Unsupported clock_mode: {clock_mode}")
     # Balance across temperatures
     by_temp = defaultdict(list)
     for e in emb_feats_list:
@@ -365,14 +393,17 @@ def sample_sequence_batch(
         e = rng.choice(by_temp[t_sel])
         L = int(e["L"])
         r = rate_map[e["temp_c"]]
-        s_true = e["hpf_init"] + r * e["t_elapsed"]
-        t_el = e["t_elapsed"]
+        t_el = np.asarray(e["t_elapsed"], dtype=np.float64)
+        s_true = float(e["hpf_init"]) + r * t_el
+        dt_step = float(np.median(np.diff(t_el))) if L > 1 else 0.1
+        if not math.isfinite(dt_step) or dt_step <= 0.0:
+            dt_step = 0.1
 
         if not anti_step_warp:
-            # Ablation: no tempo warping, start near beginning so step k tracks time
-            max_st = min(5, max(0, L - seq_len))
+            # Ablation: no tempo warping (alpha=1.0), uniform random start covering the full trajectory
+            max_st = max(0, L - seq_len)
             st = rng.randint(0, max_st)
-            idxs = np.minimum(st + np.arange(seq_len), L - 1)
+            idxs = np.minimum(st + np.arange(seq_len, dtype=np.int64), L - 1)
         else:
             mode = rng.random()
             if mode < 0.30:
@@ -382,29 +413,44 @@ def sample_sequence_batch(
                     st = int(np.clip(np.searchsorted(s_true, target_s0), 0, L - seq_len))
                 else:
                     st = rng.randint(0, max(0, L - seq_len))
-                idxs = np.minimum(st + np.arange(seq_len), L - 1)
+                idxs = np.minimum(st + np.arange(seq_len, dtype=np.int64), L - 1)
             elif mode < 0.65:
-                # Anti-step-counting tempo warping: alpha in [0.4, 2.2]
-                alpha = rng.uniform(warp_alpha_min, warp_alpha_max)
-                span = int(round((seq_len - 1) * alpha))
-                max_st = max(0, L - max(8, min(L - 1, span)))
+                # Anti-step-counting tempo warping: strictly bound alpha and st so st + (seq_len-1)*alpha <= L-1
+                max_alpha = min(float(warp_alpha_max), float(max(0, L - 1)) / float(max(1, seq_len - 1)))
+                min_alpha = min(float(warp_alpha_min), max_alpha)
+                alpha = rng.uniform(min_alpha, max_alpha)
+                max_st = max(0, int(math.floor((L - 1) - (seq_len - 1) * alpha)))
                 st = rng.randint(0, max_st)
-                idxs = np.clip(np.round(st + np.arange(seq_len) * alpha).astype(np.int64), 0, L - 1)
+                idxs = np.clip(np.round(st + np.arange(seq_len, dtype=np.float64) * alpha).astype(np.int64), 0, L - 1)
             elif mode < 0.90:
-                # Simulated developmental arrest / freeze after random onset
-                alpha = rng.uniform(0.5, 1.8)
-                st = rng.randint(0, max(0, L // 3))
-                onset = rng.randint(max(6, seq_len // 8), max(8, (seq_len * 3) // 4))
-                steps = np.arange(seq_len)
-                eff = np.where(steps < onset, steps, onset)
+                # Simulated developmental arrest / freeze after random onset (bounded so freeze is interior)
+                lo_on = min(max(6, seq_len // 8), max(1, seq_len - 2))
+                hi_on = min(max(lo_on, (seq_len * 3) // 4), max(lo_on, seq_len - 1))
+                onset = rng.randint(lo_on, hi_on)
+                max_a = min(1.8, float(max(0, L - 1)) / float(max(1, onset)))
+                min_a = min(0.5, max_a)
+                alpha = rng.uniform(min_a, max_a)
+                max_st = min(max(0, L // 3), max(0, int(math.floor((L - 1) - onset * alpha))))
+                st = rng.randint(0, max_st)
+                steps = np.arange(seq_len, dtype=np.float64)
+                eff = np.where(steps < onset, steps, float(onset))
                 idxs = np.clip(np.round(st + eff * alpha).astype(np.int64), 0, L - 1)
             else:
-                # Piecewise speed change (e.g., slow down mid-trajectory)
+                # Piecewise speed change (bounded so total span never clips past L-1)
+                lo_on = min(max(8, seq_len // 5), max(1, seq_len - 2))
+                hi_on = min(max(lo_on, (seq_len * 2) // 3), max(lo_on, seq_len - 1))
+                onset = rng.randint(lo_on, hi_on)
                 alpha1 = rng.uniform(0.7, 1.8)
                 alpha2 = rng.uniform(0.25, 0.85)
-                onset = rng.randint(max(8, seq_len // 5), max(10, (seq_len * 2) // 3))
-                st = rng.randint(0, max(0, L // 4))
-                steps = np.arange(seq_len)
+                total_span = onset * alpha1 + max(0, seq_len - 1 - onset) * alpha2
+                if total_span > max(0, L - 1) and total_span > 0.0:
+                    scale = float(max(0, L - 1)) / total_span
+                    alpha1 *= scale
+                    alpha2 *= scale
+                    total_span = float(max(0, L - 1))
+                max_st = min(max(0, L // 4), max(0, int(math.floor((L - 1) - total_span))))
+                st = rng.randint(0, max_st)
+                steps = np.arange(seq_len, dtype=np.float64)
                 pos = np.where(steps < onset, steps * alpha1, onset * alpha1 + (steps - onset) * alpha2)
                 idxs = np.clip(np.round(st + pos).astype(np.int64), 0, L - 1)
 
@@ -413,9 +459,11 @@ def sample_sequence_batch(
             feat_seq += np.random.normal(0.0, feat_noise_std, size=feat_seq.shape).astype(np.float32)
 
         X[b] = feat_seq
-        Y[b] = s_true[idxs]
+        Y[b] = s_true[idxs].astype(np.float32)
         T_seq[b] = float(e["temp_c"])
-        # Note: for early_concat_shortcut, elapsed physical time matches the sampled observation clock
-        t_seq[b] = t_el[idxs]
+        if clock_mode == "physical_monotonic":
+            t_seq[b] = (t_el[st] + np.arange(seq_len, dtype=np.float64) * dt_step).astype(np.float32)
+        else:
+            t_seq[b] = t_el[idxs].astype(np.float32)
 
     return X, Y, T_seq, t_seq

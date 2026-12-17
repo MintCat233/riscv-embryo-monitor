@@ -113,11 +113,35 @@ def build_early_lo_samples(rows, dates, frames=4, allowed_track_ids=None):
     return samples
 
 
+def _safe_loader_kwargs(frames: int, batch_size: int, max_workers: int = 8) -> dict:
+    """Bound DataLoader workers and prefetching so 8-frame batches never exhaust /dev/shm."""
+    shm_bytes = None
+    try:
+        st = os.statvfs("/dev/shm")
+        shm_bytes = st.f_bavail * st.f_frsize
+    except Exception:
+        pass
+    workers = max_workers
+    if frames >= 8:
+        workers = min(workers, 4)
+    if shm_bytes is not None:
+        # Rough upper bound per queued batch: batch_size * frames * 224 * 224 * 3 bytes
+        est_batch_bytes = max(1, batch_size * frames * 224 * 224 * 3)
+        budget = max(est_batch_bytes, int(shm_bytes * 0.45))
+        max_by_shm = max(1, int(budget // (est_batch_bytes * 2)))
+        workers = min(workers, max_by_shm)
+    kwargs = {"num_workers": workers, "pin_memory": True}
+    if workers > 0 and (frames >= 8 or (shm_bytes is not None and shm_bytes <= 4 * 1024**3)):
+        kwargs["prefetch_factor"] = 1
+    return kwargs
+
+
 class WindowDataset(Dataset):
-    def __init__(self, pixels_path, samples):
+    def __init__(self, pixels_path, samples, dt_quant_s: float = 5.0):
         self.pixels_path = str(pixels_path)
         self.pixels = None
         self.samples = samples
+        self.dt_quant_s = float(dt_quant_s)
 
     def __len__(self):
         return len(self.samples)
@@ -131,9 +155,15 @@ class WindowDataset(Dataset):
         now = s["time_s"]
         T = len(ts)
         meta = np.zeros((T, 3), dtype=np.float32)
+        q = self.dt_quant_s
         for ti in range(T):
-            meta[ti, 0] = 0.0 if ti == 0 else (ts[ti] - ts[ti - 1]) / 3600.0
-            meta[ti, 1] = (now - ts[ti]) / 3600.0
+            raw_dt = 0.0 if ti == 0 else (ts[ti] - ts[ti - 1])
+            raw_age = now - ts[ti]
+            if q > 0:
+                raw_dt = round(raw_dt / q) * q
+                raw_age = round(raw_age / q) * q
+            meta[ti, 0] = raw_dt / 3600.0
+            meta[ti, 1] = raw_age / 3600.0
             meta[ti, 2] = 1.0
         return imgs, meta, np.int64(s["label"]), np.int64(s["frame_index"]), i
 
@@ -304,8 +334,11 @@ class DecoupledEmbryoNetV2(nn.Module):
 @torch.inference_mode()
 def evaluate(model, pixels_path, samples, device="cuda", batch_size=128):
     model.eval()
+    frames = len(samples[0]["indices"]) if samples else 4
+    eff_bs = min(batch_size, 64) if frames >= 8 else batch_size
     ds = WindowDataset(pixels_path, samples)
-    dl = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=8, pin_memory=True)
+    dl_kw = _safe_loader_kwargs(frames, eff_bs, max_workers=8)
+    dl = DataLoader(ds, batch_size=eff_bs, shuffle=False, **dl_kw)
     probs = np.zeros(len(samples), dtype=np.float64)
     for imgs, meta, _, _, idxs in dl:
         imgs = imgs.to(device, non_blocking=True)
@@ -456,12 +489,18 @@ def main():
         t_ep = time.perf_counter()
         gen = torch.Generator().manual_seed(args.seed + epoch * 997)
         sampler = WeightedRandomSampler(weights, num_samples=len(train_samples), replacement=True, generator=gen)
-        train_dl = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=8, pin_memory=True, drop_last=True)
+        train_dl = DataLoader(
+            train_ds, batch_size=args.batch_size, sampler=sampler, drop_last=True,
+            **_safe_loader_kwargs(args.frames, args.batch_size, max_workers=8),
+        )
 
         early_iter = None
         if args.anti_shortcut_lambda > 0 and len(early_train_samples) > 0:
             early_bs = max(16, args.batch_size // 4)
-            early_dl = DataLoader(early_train_ds, batch_size=early_bs, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
+            early_dl = DataLoader(
+                early_train_ds, batch_size=early_bs, shuffle=True, drop_last=True,
+                **_safe_loader_kwargs(args.frames, early_bs, max_workers=4),
+            )
             early_iter = iter(early_dl)
 
         model.train()
@@ -580,6 +619,9 @@ def main():
     summary = {
         "args": vars(args),
         "selection_mode": selection_mode,
+        "dt_quant_s": 5.0,
+        "train_supervised_key_count": len({(s["track_id"], int(s["frame_index"])) for s in train_samples}),
+        "val_supervised_key_count": len({(s["track_id"], int(s["frame_index"])) for s in select_val_samples}),
         "split_tracks": split_tracks_meta,
         "best_epoch": best_epoch,
         "best_inner_val": history[best_epoch - 1],

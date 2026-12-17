@@ -41,7 +41,11 @@ def _equal_donor_p95(trajectories):
 
 
 class BalancedStageBank(StagePrototypeBank):
-    """One directional vote per donor per bin. Distance scales exclude the donor scored."""
+    """One directional vote per donor per bin. Distance scales exclude the donor scored.
+
+    Supports both single-head states `[L, H]` and multi-head states `[L, K, H]`, where each head
+    fits its own directional prototype bank independently and LOO distances are averaged across heads.
+    """
     def _mapping(self, stage, valid):
         centers = (np.flatnonzero(valid) + .5) * self.bin_width_h
         ids = np.flatnonzero(valid)
@@ -57,9 +61,7 @@ class BalancedStageBank(StagePrototypeBank):
         ref = _unit((1 - w[:, None]) * vectors[lo] + w[:, None] * vectors[hi])
         return np.clip(1 - (_unit(x) * ref).sum(-1), 0., 2.).astype(np.float32)
 
-    def fit(self, states_list, stages_list):
-        if len(states_list) != len(stages_list) or len(states_list) < 2:
-            raise ValueError("Need at least two matching training donor trajectories")
+    def _fit_single_head(self, states_list, stages_list):
         votes = np.zeros((len(states_list), self.num_bins, states_list[0].shape[-1]), np.float64)
         bins = []
         for i, (x, stage) in enumerate(zip(states_list, stages_list)):
@@ -90,9 +92,60 @@ class BalancedStageBank(StagePrototypeBank):
             n = int(self.donor_counts[b])
             local = _equal_donor_p95([d[idx == b] for d, idx in zip(scores, bins)])
             self.bin_p95[b] = max(1e-3, (n * local + 20 * self.global_p95) / (n + 20))
+        return scores, bins
+
+    def fit(self, states_list, stages_list):
+        if len(states_list) != len(stages_list) or len(states_list) < 2:
+            raise ValueError("Need at least two matching training donor trajectories")
+        first = np.asarray(states_list[0], dtype=np.float32)
+        if first.ndim == 3:
+            k_heads = int(first.shape[1])
+            self.num_heads = k_heads
+            self.head_banks = []
+            per_head_loo = []
+            bins = None
+            for k in range(k_heads):
+                hb = BalancedStageBank(self.bin_width_h, self.max_stage_h)
+                loo_k, bins_k = hb._fit_single_head(
+                    [np.asarray(x, dtype=np.float32)[:, k, :] for x in states_list],
+                    stages_list,
+                )
+                self.head_banks.append(hb)
+                per_head_loo.append(loo_k)
+                bins = bins_k
+            self.donor_counts = np.min([hb.donor_counts for hb in self.head_banks], axis=0)
+            self.valid_bins = np.all([hb.valid_bins for hb in self.head_banks], axis=0)
+            if not self.valid_bins.any():
+                raise ValueError("No stage with two overlapping prototype donors across heads")
+            self.prototypes = np.stack([hb.prototypes for hb in self.head_banks], axis=0)
+            ens_scores = [
+                np.mean([per_head_loo[k][i] for k in range(k_heads)], axis=0).astype(np.float32)
+                for i in range(len(states_list))
+            ]
+            self.global_p95 = max(_equal_donor_p95(ens_scores), 1e-3)
+            self.bin_p95 = np.full(self.num_bins, self.global_p95, np.float32)
+            for b in np.flatnonzero(self.valid_bins):
+                n = int(self.donor_counts[b])
+                local = _equal_donor_p95([d[idx == b] for d, idx in zip(ens_scores, bins)])
+                self.bin_p95[b] = max(1e-3, (n * local + 20 * self.global_p95) / (n + 20))
+            return self
+
+        self.head_banks = None
+        self.num_heads = 1
+        self._fit_single_head([np.asarray(x, dtype=np.float32) for x in states_list], stages_list)
         return self
 
     def score(self, states, ref_stages):
+        if self.head_banks is not None:
+            z = np.asarray(states, dtype=np.float32)
+            if z.ndim != 3 or z.shape[1] != len(self.head_banks):
+                raise ValueError(
+                    f"Expected multi-head states [L, {len(self.head_banks)}, H], got shape {z.shape}"
+                )
+            return np.mean(
+                [hb.score(z[:, k, :], ref_stages) for k, hb in enumerate(self.head_banks)],
+                axis=0,
+            ).astype(np.float32)
         return self._distance(states, ref_stages, self.prototypes, self.valid_bins)
 
     def ratio(self, states, ref_stages):
@@ -101,10 +154,21 @@ class BalancedStageBank(StagePrototypeBank):
         return self.score(states, ref_stages) / np.maximum(scale, 1e-3)
 
     def to_dict(self):
-        return dict(method="donor_equal_linear_loo_v1", bin_width_h=self.bin_width_h,
-                    max_stage_h=self.max_stage_h, valid_bins=self.valid_bins.tolist(),
-                    donor_counts=self.donor_counts.tolist(), prototypes=self.prototypes.tolist(),
-                    global_p95_cos_dist=self.global_p95, bin_p95=self.bin_p95.tolist())
+        out = dict(
+            method="donor_equal_linear_loo_v2_perhead" if self.head_banks is not None else "donor_equal_linear_loo_v1",
+            bin_width_h=float(self.bin_width_h),
+            max_stage_h=float(self.max_stage_h),
+            num_heads=int(self.num_heads),
+            valid_bins=self.valid_bins.tolist(),
+            donor_counts=self.donor_counts.tolist(),
+            global_p95_cos_dist=float(self.global_p95),
+            bin_p95=self.bin_p95.astype(float).tolist(),
+        )
+        if self.head_banks is not None:
+            out["per_head_banks"] = [hb.to_dict() for hb in self.head_banks]
+        else:
+            out["prototypes"] = self.prototypes.astype(float).tolist()
+        return out
 
 
 class LocalClock(BaseThermalBranch):

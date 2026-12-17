@@ -112,7 +112,16 @@ class WindowLNGRU(nn.Module):
         return self.fc(self.drop(out[:, -1, :]))
 
 
-def make_track_seqs(rows, dates_set=None):
+def make_track_seqs(rows, dates_set=None, dt_mode="fixed"):
+    """
+    Build per-track feature index & interval sequences.
+    dt_mode:
+      - 'fixed': constant nominal 5-min step (300/3600 h) for t >= 1 (eliminates sub-second cadence shortcut!)
+      - 'round5s': raw delta-t rounded to nearest 5 seconds (destroys sub-second cadence signature)
+      - 'raw': unquantized raw delta-t in hours (kept strictly for timing-ablation diagnostics)
+    """
+    if dt_mode not in ("fixed", "round5s", "raw"):
+        raise ValueError(f"Unsupported dt_mode: {dt_mode}")
     by_track = defaultdict(list)
     for idx, r in enumerate(rows):
         by_track[r["track_id"]].append((int(r["frame_index"]), float(r["relative_time_s"]), int(r["label"]), r["experiment"], idx))
@@ -123,9 +132,15 @@ def make_track_seqs(rows, dates_set=None):
         if dates_set is not None and exp.split("_", 1)[0] not in dates_set:
             continue
         idxs = [x[4] for x in items]
-        ts = np.array([x[1] for x in items], dtype=np.float32)
-        dt = np.zeros_like(ts)
-        dt[1:] = (ts[1:] - ts[:-1]) / 3600.0
+        ts = np.array([x[1] for x in items], dtype=np.float64)
+        dt = np.zeros(len(ts), dtype=np.float32)
+        if len(ts) > 1:
+            if dt_mode == "fixed":
+                dt[1:] = np.float32(300.0 / 3600.0)
+            elif dt_mode == "round5s":
+                dt[1:] = (np.round((ts[1:] - ts[:-1]) / 5.0) * 5.0 / 3600.0).astype(np.float32)
+            else:
+                dt[1:] = ((ts[1:] - ts[:-1]) / 3600.0).astype(np.float32)
         labels = np.array([x[2] for x in items], dtype=np.int64)
         fis = np.array([x[0] for x in items], dtype=np.int64)
         seqs.append((tid, exp, idxs, dt, labels, fis))
@@ -147,12 +162,14 @@ def fit_temperature(logits, labels):
     return float(torch.exp(log_t).item())
 
 
-def eval_streaming_seqs(model, feats_t, seqs, filter_keys, temperature=1.0):
+def eval_streaming_seqs(model, feats_t, seqs, filter_keys, temperature=1.0, zero_visual=False):
     model.eval()
     ys, ps, lgs, trks, exps, fis_out = [], [], [], [], [], []
     with torch.inference_mode():
         for tid, exp, idxs, dt, labels, fis in seqs:
             x = feats_t[idxs].unsqueeze(0).to(DEVICE)
+            if zero_visual:
+                x = torch.zeros_like(x)
             d = torch.from_numpy(dt).view(1, -1, 1).to(DEVICE)
             lg = model(x, d).squeeze(0).cpu().numpy()
             scaled = lg / temperature
@@ -169,26 +186,22 @@ def eval_streaming_seqs(model, feats_t, seqs, filter_keys, temperature=1.0):
 def train_streaming_head(feats_tr_t, train_rows, train_dates, eval_dates, eval_keys, probe_keys,
                          use_ln=True, anti_lambda=0.5, epochs=25, seed=20261202,
                          selection_mode="val_dates", train_keys=None,
-                         inner_train_track_ids=None, inner_val_track_ids=None, select_only=False):
+                         inner_train_track_ids=None, inner_val_track_ids=None, select_only=False,
+                         dt_mode="fixed", restrict_train_to_window_keys=True, zero_visual=False):
     """
     Train Causal LayerNorm-StreamingGRU head.
-      - selection_mode='shared_internal_val': Strictly leak-free LODO mode. Reuses the EXACT SAME
-        `inner_train_track_ids` and `inner_val_track_ids` saved inside the backbone checkpoint
-        (NEVER re-splits independently, guaranteeing zero backbone-to-head validation leakage!).
-        Selects `best_state` and fits `T_cal` strictly on `inner_val_track_ids`, and evaluates
-        `eval_dates` (the held-out fold) ONCE at the end.
-      - selection_mode='last': Fixed-schedule training on 100% of `train_dates` without per-epoch
-        validation; uses final-epoch weights (`T_cal=1.0`) and evaluates `eval_dates` ONCE at the end.
-      - selection_mode='val_dates': Used ONLY in the non-LODO pipeline where `eval_dates` (210531) is
-        a dev-val split disjoint from the external 17,029-window official test set.
+      - dt_mode='fixed' (default): eliminates acquisition-cadence timing shortcut (Audit R3 §1).
+      - restrict_train_to_window_keys=True (default): aligns streaming head CE targets 1:1 with
+        backbone build_windows targets (Audit R5 §1).
     """
     set_seed(seed)
     D = feats_tr_t.shape[1]
-    all_tr_seqs = make_track_seqs(train_rows, set(train_dates))
-    outer_va_seqs = make_track_seqs(train_rows, set(eval_dates))
-    pr_seqs = make_track_seqs(train_rows, {"210423"})
+    all_tr_seqs = make_track_seqs(train_rows, set(train_dates), dt_mode=dt_mode)
+    outer_va_seqs = make_track_seqs(train_rows, set(eval_dates), dt_mode=dt_mode)
+    pr_seqs = make_track_seqs(train_rows, {"210423"}, dt_mode=dt_mode)
 
     outer_va_tids = {s[0] for s in outer_va_seqs}
+    fit_keys = None
     if selection_mode == "shared_internal_val":
         if train_keys is None or inner_train_track_ids is None or inner_val_track_ids is None:
             raise ValueError(
@@ -206,12 +219,20 @@ def train_streaming_head(feats_tr_t, train_rows, train_dates, eval_dates, eval_k
         if not tr_seqs or not select_seqs:
             raise ValueError(f"Empty shared split: tr_seqs={len(tr_seqs)}, select_seqs={len(select_seqs)}")
         select_keys = {k for k in train_keys if k[0] in inner_va_set}
+        if restrict_train_to_window_keys:
+            fit_keys = {k for k in train_keys if k[0] in inner_tr_set}
+            if not fit_keys:
+                raise ValueError("Empty fit_keys when restricting streaming supervision to window targets")
     elif selection_mode == "last":
         tr_seqs = all_tr_seqs
         select_seqs, select_keys = None, None
+        if restrict_train_to_window_keys and train_keys is not None:
+            fit_keys = set(train_keys)
     elif selection_mode == "val_dates":
         tr_seqs = all_tr_seqs
         select_seqs, select_keys = outer_va_seqs, eval_keys
+        if restrict_train_to_window_keys and train_keys is not None:
+            fit_keys = set(train_keys)
     else:
         raise ValueError(f"Unknown selection_mode: {selection_mode}")
 
@@ -232,17 +253,23 @@ def train_streaming_head(feats_tr_t, train_rows, train_dates, eval_dates, eval_k
             DT = torch.zeros((B, max_l, 1), dtype=torch.float32, device=DEVICE)
             Y = torch.full((B, max_l), -100, dtype=torch.long, device=DEVICE)
             EM = torch.zeros((B, max_l), dtype=torch.bool, device=DEVICE)
-            for bi, (_, _, idxs, dt, labels, fis) in enumerate(batch):
+            for bi, (tid, _, idxs, dt, labels, fis) in enumerate(batch):
                 L = len(idxs)
-                X[bi, :L] = feats_tr_t[idxs].to(DEVICE)
+                if not zero_visual:
+                    X[bi, :L] = feats_tr_t[idxs].to(DEVICE)
                 DT[bi, :L, 0] = torch.from_numpy(dt).to(DEVICE)
                 valid = (labels == 0) | (labels == 1)
+                if fit_keys is not None:
+                    in_keys = np.array([(tid, int(fi)) in fit_keys for fi in fis], dtype=bool)
+                    valid = valid & in_keys
                 Y[bi, :L] = torch.from_numpy(np.where(valid, labels, -100)).to(DEVICE)
                 EM[bi, :L] = torch.from_numpy((fis >= 15) & (fis <= 80)).to(DEVICE)
+            if not (Y != -100).any():
+                continue
             opt.zero_grad(set_to_none=True)
             lg = model(X, DT)
             loss_ce = F.cross_entropy(lg.reshape(-1, 2), Y.reshape(-1), ignore_index=-100, label_smoothing=0.05)
-            if anti_lambda > 0 and EM.any():
+            if anti_lambda > 0 and EM.any() and not zero_visual:
                 elg = lg[EM]
                 elp = F.log_softmax(elg, dim=-1)
                 loss_anti = -0.5 * (elp[:, 0] + elp[:, 1]).mean() - math.log(2.0)
@@ -256,7 +283,9 @@ def train_streaming_head(feats_tr_t, train_rows, train_dates, eval_dates, eval_k
 
         # Model selection strictly on select_seqs (NEVER touches held-out fold in shared_internal_val/last modes!)
         if select_seqs is not None:
-            m_sel, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, select_seqs, select_keys)
+            m_sel, _, _, _, _, _, _ = eval_streaming_seqs(
+                model, feats_tr_t, select_seqs, select_keys, zero_visual=zero_visual
+            )
             f1 = m_sel["track_balanced"]["macro_f1"]
             if f1 > best_f1:
                 best_f1 = f1
@@ -268,7 +297,9 @@ def train_streaming_head(feats_tr_t, train_rows, train_dates, eval_dates, eval_k
 
     # Fit temperature strictly on select_seqs (never on held-out test fold!)
     if select_seqs is not None:
-        _, sy, _, sl, _, _, _ = eval_streaming_seqs(model, feats_tr_t, select_seqs, select_keys)
+        _, sy, _, sl, _, _, _ = eval_streaming_seqs(
+            model, feats_tr_t, select_seqs, select_keys, zero_visual=zero_visual
+        )
         T_cal = fit_temperature(sl, sy)
     else:
         T_cal = 1.0
@@ -279,9 +310,9 @@ def train_streaming_head(feats_tr_t, train_rows, train_dates, eval_dates, eval_k
         return best_state, T_cal, best_f1
 
     # One-shot evaluation on outer_va_seqs (held-out fold in LODO, or dev-val in non-LODO)
-    mv, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, outer_va_seqs, eval_keys)
-    mv_cal, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, outer_va_seqs, eval_keys, temperature=T_cal)
-    mp, _, pp, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, pr_seqs, probe_keys, temperature=T_cal)
+    mv, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, outer_va_seqs, eval_keys, zero_visual=zero_visual)
+    mv_cal, _, _, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, outer_va_seqs, eval_keys, temperature=T_cal, zero_visual=zero_visual)
+    mp, _, pp, _, _, _, _ = eval_streaming_seqs(model, feats_tr_t, pr_seqs, probe_keys, temperature=T_cal, zero_visual=zero_visual)
     return model, best_state, T_cal, mv, mv_cal, float((pp >= 0.5).mean()) * 100.0
 
 

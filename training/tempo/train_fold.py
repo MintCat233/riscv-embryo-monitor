@@ -30,7 +30,7 @@ import continuous_calibration as continuous
 import paired_study as paired
 from stage_candidates import persistent_bias_loss, progression_loss
 
-EVAL_PROTOCOL_VERSION = "v3_1_causal_clock_paired_channels_20261216"
+EVAL_PROTOCOL_VERSION = "v5_0_fov_audited_dual_20261216"
 ALERT_RULE_SPEC = {
     "calibration_source": "internal_val_embryos_train_temps_only",
     "warmup_hpf": 2.0,
@@ -55,15 +55,30 @@ def sha256_path(path):
 
 
 def compute_cache_data_fingerprint(cache: "MedakaMultimodalCache") -> str:
-    """Bind trajectory membership, time grid and frame-to-cache lookup to this run."""
+    """Bind trajectory membership, time grid, row lookup, and sampled pixel bytes to this run."""
     items = []
     for tr in cache.tracks:
         h = hashlib.sha256()
-        for key, dtype in (("hpf", "<f4"), ("t_elapsed_h", "<f4"), ("lo", "<i8"),
+        for key, dtype in (("hpf", "<f8"), ("t_elapsed_h", "<f8"), ("lo", "<i8"),
                            ("row_indices", "<i8")):
             h.update(np.asarray(getattr(tr, key, []), dtype=dtype).tobytes())
         items.append((tr.embryo_id, float(tr.temp_c), getattr(tr, "npy_key", ""), h.hexdigest()))
-    return hashlib.sha256(json.dumps(sorted(items), separators=(",", ":")).encode()).hexdigest()
+    pixel_digests = []
+    arrays = getattr(cache, "arrays", None)
+    if isinstance(arrays, dict):
+        for npy_key in sorted(arrays.keys()):
+            arr = arrays[npy_key]
+            if isinstance(arr, np.ndarray) and arr.ndim >= 2 and len(arr) > 0:
+                n = int(len(arr))
+                step = max(1, n // 16)
+                idxs = sorted({0, min(1, n - 1), n // 4, n // 2, (3 * n) // 4, n - 1, *range(0, n, step)})
+                ph = hashlib.sha256()
+                ph.update(f"{arr.shape}:{arr.dtype}".encode())
+                for idx in idxs:
+                    ph.update(np.ascontiguousarray(arr[idx]).tobytes())
+                pixel_digests.append((npy_key, list(arr.shape), str(arr.dtype), ph.hexdigest()))
+    payload = {"tracks": sorted(items), "pixels": pixel_digests}
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
 
 
 def fold_membership(groups, test_temp):
@@ -74,6 +89,12 @@ def fold_membership(groups, test_temp):
     ids = [tr.embryo_id for tr in train + val + test]
     if len(set(ids)) != len(ids):
         raise ValueError("An embryo occurs more than once across fold splits")
+    if all(bool(getattr(tr, "well_xy", "")) for tr in train + val + test):
+        def _fovs(ts):
+            return {f"{getattr(tr, 'dataset_name', '')}/{tr.well_xy}" for tr in ts}
+        tr_f, va_f, te_f = _fovs(train), _fovs(val), _fovs(test)
+        if (tr_f & va_f) or (tr_f & te_f) or (va_f & te_f):
+            raise ValueError("Shared microscope FOV well_xy across train/val/test splits")
     return {name: sorted(t.embryo_id for t in tracks)
             for name, tracks in zip(("train", "val", "test"), groups)}
 
@@ -107,13 +128,139 @@ def teacher_input(cfg, folder, test_temp, data_fp, members):
     return ckpt, digest
 
 
+def backbone_cnn_signature(cfg: "ExperimentConfig") -> dict:
+    """Exact Stage-A CNN training signature used to verify safe same-fold backbone reuse."""
+    return {
+        "backbone": cfg.backbone,
+        "teacher_source": cfg.teacher_source,
+        "rate_source": cfg.rate_source,
+        "use_zscore": bool(cfg.use_zscore),
+        "use_aug": bool(cfg.use_aug),
+        "stage_uniform_sampling": bool(cfg.stage_uniform_sampling),
+        "num_stage_bins": int(cfg.num_stage_bins),
+        "unfreeze_from": int(cfg.unfreeze_from),
+        "cnn_epochs": int(cfg.cnn_epochs),
+        "cnn_steps_per_epoch": int(cfg.cnn_steps_per_epoch),
+        "cnn_batch_size": int(cfg.cnn_batch_size),
+        "cnn_lr": float(cfg.cnn_lr),
+        "cnn_head_lr": float(cfg.cnn_head_lr),
+        "cnn_weight_decay": float(cfg.cnn_weight_decay),
+        "use_bf16": bool(cfg.use_bf16),
+        "seed": int(cfg.seed),
+        "val_frac": float(cfg.val_frac),
+    }
+
+
+def backbone_input(cfg, folder, test_temp, data_fp, members):
+    """Cryptographically verify a donor backbone checkpoint from the exact same fold & CNN config."""
+    if folder is None:
+        return None, None
+    path = folder / "backbone_best.pt"
+    if not path.is_file():
+        raise RuntimeError(f"Donor backbone checkpoint missing: {path}")
+    import io
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    ckpt = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+    expected_cnn = backbone_cnn_signature(cfg)
+    required = dict(
+        test_temp=test_temp,
+        data_fingerprint=data_fp,
+        members=members,
+        arch=cfg.backbone,
+        protocol_version=EVAL_PROTOCOL_VERSION,
+        cnn_signature=expected_cnn,
+        teacher_sha256=None,
+    )
+    for key, value in required.items():
+        if ckpt.get(key) != value:
+            raise RuntimeError(f"Donor backbone mismatch ({key}): {path}")
+    if not ckpt.get("state_dict"):
+        raise RuntimeError(f"Empty donor backbone state: {path}")
+    manifest = folder / "fold_result.json"
+    if not manifest.is_file() or json.loads(manifest.read_text()).get(
+            "artifact_sha256", {}).get(path.name) != digest:
+        raise RuntimeError(f"Unverified donor backbone checkpoint: {path}")
+    return ckpt, digest
+
+
+def validate_continuous_counts(metrics: dict, expected_normal_n: int, label: str = "continuous") -> List[str]:
+    """Verify exact per-embryo & per-channel count reconciliation and finiteness."""
+    errs = []
+    if not isinstance(metrics, dict):
+        return [f"{label}: missing metrics dict"]
+    nonfin = check_finite_nested(metrics, label)
+    if nonfin:
+        errs.append(f"{label}: non-finite values {nonfin[:4]}")
+    n_norm = metrics.get("normal_n")
+    fp = metrics.get("normal_fp")
+    if not isinstance(n_norm, int) or isinstance(n_norm, bool) or n_norm != expected_normal_n:
+        errs.append(f"{label}: normal_n={n_norm!r} != expected {expected_normal_n}")
+    if not isinstance(fp, int) or isinstance(fp, bool) or not (0 <= fp <= expected_normal_n):
+        errs.append(f"{label}: invalid normal_fp={fp!r} for normal_n={expected_normal_n}")
+    by_sc = metrics.get("by_scenario", {})
+    if not isinstance(by_sc, dict) or set(by_sc.keys()) != set(continuous.SPEC["scenarios"]):
+        errs.append(f"{label}: scenario keys mismatch")
+        return errs
+    valid_channels = set(continuous.CHANNELS)
+    for kind, st in by_sc.items():
+        if not isinstance(st, dict):
+            errs.append(f"{label}/{kind}: non-dict scenario stats")
+            continue
+        n = st.get("n")
+        inel = st.get("ineligible")
+        early = st.get("early")
+        clean = st.get("clean")
+        missed = st.get("missed")
+        paired_n = st.get("paired")
+        tp = st.get("target_paired")
+        w6 = st.get("target_within_6h")
+        vals = (n, inel, early, clean, missed, paired_n, tp, w6)
+        if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in vals):
+            errs.append(f"{label}/{kind}: non-integer or negative counts")
+            continue
+        if n + inel != expected_normal_n:
+            errs.append(f"{label}/{kind}: n({n}) + ineligible({inel}) != normal_n({expected_normal_n})")
+        if early + clean + missed != n:
+            errs.append(f"{label}/{kind}: early({early}) + clean({clean}) + missed({missed}) != n({n})")
+        if not (0 <= w6 <= tp <= paired_n <= clean <= n):
+            errs.append(f"{label}/{kind}: hierarchy violation 0<={w6}<={tp}<={paired_n}<={clean}<={n}")
+        by_ch = st.get("by_channel", {})
+        if not isinstance(by_ch, dict):
+            errs.append(f"{label}/{kind}: by_channel is not a dict")
+            continue
+        ch_n_sum = 0
+        ch_p_sum = 0
+        for ch_name, ch_val in by_ch.items():
+            if ch_name not in valid_channels:
+                errs.append(f"{label}/{kind}: invalid channel {ch_name!r}")
+                continue
+            if not isinstance(ch_val, dict):
+                errs.append(f"{label}/{kind}/{ch_name}: non-dict channel stats")
+                continue
+            cn = ch_val.get("n")
+            cp = ch_val.get("paired")
+            if (not isinstance(cn, int) or isinstance(cn, bool) or cn < 0
+                    or not isinstance(cp, int) or isinstance(cp, bool) or not (0 <= cp <= cn)):
+                errs.append(f"{label}/{kind}/{ch_name}: invalid channel counts n={cn!r} paired={cp!r}")
+                continue
+            ch_n_sum += cn
+            ch_p_sum += cp
+        if ch_n_sum != n:
+            errs.append(f"{label}/{kind}: by_channel n sum({ch_n_sum}) != {n}")
+        if ch_p_sum != tp:
+            errs.append(f"{label}/{kind}: by_channel paired sum({ch_p_sum}) != {tp}")
+    return errs
+
+
 def build_protocol_signature(cfg: "ExperimentConfig", test_temp: float, data_fingerprint: str,
-                             members=None, teacher_sha256=None) -> dict:
+                             members=None, teacher_sha256=None, backbone_source_sha256=None) -> dict:
     sig_core = {
         "protocol_version": EVAL_PROTOCOL_VERSION,
         "config": cfg.to_dict(),
         "members": members,
         "teacher_sha256": teacher_sha256,
+        "backbone_source_sha256": backbone_source_sha256,
         "exp_name": cfg.exp_name,
         "test_temp_c": round(float(test_temp), 3),
         "backbone": cfg.backbone,
@@ -144,11 +291,40 @@ def verify_existing_fold_result(result_path: Path, expected_sig: dict) -> dict:
         mismatches.append(f"test_temp_c: existing={existing.get('test_temp_c')!r} != expected={expected_sig['test_temp_c']!r}")
     if existing.get("alert_rule_spec") != expected_sig["alert_rule_spec"]:
         mismatches.append("alert_rule_spec mismatch")
+    bad_vals = check_finite_nested(existing, "fold_result")
+    if bad_vals:
+        mismatches.append(f"non-finite values: {bad_vals[:4]}")
     if not continuous.complete(existing):
         mismatches.append("missing continuous calibration or replay")
-    for key in ("config", "members", "teacher_sha256"):
+    for key in ("config", "members", "teacher_sha256", "backbone_source_sha256"):
         if key not in existing or existing[key] != expected_sig[key]:
             mismatches.append(key)
+    expected_members = expected_sig.get("members") or {}
+    expected_test_n = len(expected_members["test"]) if "test" in expected_members else existing.get("n_test_embryos", 0)
+    alarm = existing.get("continuous_alarm")
+    if not isinstance(alarm, dict):
+        mismatches.append("missing continuous_alarm dict")
+    else:
+        fit_ids = alarm.get("fit_ids")
+        audit_ids = alarm.get("audit_ids")
+        if not isinstance(fit_ids, list) or not isinstance(audit_ids, list) or not audit_ids:
+            mismatches.append("invalid continuous_alarm fit_ids/audit_ids")
+        elif "selection" in expected_members and "audit" in expected_members:
+            if sorted(fit_ids) != sorted(expected_members["selection"]):
+                mismatches.append("continuous_alarm fit_ids != selection members")
+            if sorted(audit_ids) != sorted(expected_members["audit"]):
+                mismatches.append("continuous_alarm audit_ids != audit members")
+        elif "val" in expected_members:
+            if sorted(fit_ids + audit_ids) != sorted(expected_members["val"]) or (set(fit_ids) & set(audit_ids)):
+                mismatches.append("continuous_alarm fit_ids/audit_ids != val partition")
+        if isinstance(audit_ids, list):
+            mismatches.extend(
+                validate_continuous_counts(alarm.get("audit"), len(audit_ids), "continuous_alarm.audit")
+            )
+    for mode in ("locked", "reference"):
+        mismatches.extend(
+            validate_continuous_counts(existing.get("continuous_test", {}).get(mode), expected_test_n, f"continuous_test.{mode}")
+        )
     if not existing.get("locked_alert_rules", {}).get("per_branch"):
         mismatches.append("missing locked thresholds")
     if not existing.get("normal_eval_full") or not existing.get("anomaly_stress_suite"):
@@ -160,6 +336,13 @@ def verify_existing_fold_result(result_path: Path, expected_sig: dict) -> dict:
         path = result_path.parent / name
         if not path.is_file() or sha256_path(path) != existing.get("artifact_sha256", {}).get(name):
             mismatches.append(f"missing or changed {name}")
+    if not mismatches and study:
+        pr = json.loads((result_path.parent / "paired_results.json").read_text())
+        for arm in paired.ARMS:
+            for mode in ("locked", "reference"):
+                mismatches.extend(
+                    validate_continuous_counts(pr.get(arm, {}).get(mode), expected_test_n, f"paired.{arm}.{mode}")
+                )
     if not mismatches:
         bundle = json.loads((result_path.parent / "thermal_calibration.json").read_text())
         if any(bundle.get(k) != existing[k] for k in ("continuous_alarm", "locked_alert_rules")):
@@ -178,7 +361,13 @@ from torch import nn
 from torch.nn import functional as F
 
 from augment import GPUVisualPreprocessor
-from config import ExperimentConfig, SPECIES_RATES_26C, get_ablation_presets, temp_to_tag
+from config import (
+    ExperimentConfig,
+    REFERENCE_SCALE_NOTE,
+    SPECIES_RATES_26C,
+    get_ablation_presets,
+    temp_to_tag,
+)
 from dataset import (
     EmbryoTrack,
     MedakaMultimodalCache,
@@ -590,7 +779,7 @@ def train_temporal_heads_stage(
                 for e in va_embs:
                     x_v = torch.from_numpy(e["feat_in"][None, :, :]).to(head_dev)
                     t_v = torch.full((1, e["L"]), float(e["temp_c"]), dtype=torch.float32, device=head_dev)
-                    te_v = torch.from_numpy(e["t_elapsed"][None, :]).to(head_dev)
+                    te_v = torch.from_numpy(np.asarray(e["t_elapsed"], dtype=np.float32)[None, :]).to(head_dev)
                     p = model(x_v, temp_c=t_v, t_elapsed=te_v)["stage_seq"].squeeze(0).cpu().numpy()
                     s_t = e["hpf_init"] + train_rate_map[e["temp_c"]] * e["t_elapsed"]
                     m = e["t_hpf"] >= 2.0
@@ -621,11 +810,14 @@ def run_single_fold(
     out_dir: Path,
     device: torch.device,
     teacher_fold_dir: Optional[Path] = None,
+    backbone_fold_dir: Optional[Path] = None,
     force: bool = False,
 ) -> dict:
     """Execute one complete LOTO fold and persist checkpoints + fold_result.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
     result_path = out_dir / "fold_result.json"
+    if teacher_fold_dir is not None and backbone_fold_dir is not None:
+        raise ValueError("Cannot specify both --teacher-fold-dir and --backbone-fold-dir.")
     data_fp = compute_cache_data_fingerprint(cache)
     groups = cache.split_loto(test_temp=test_temp, val_frac=cfg.val_frac, seed=cfg.seed)
     members = fold_membership(groups, test_temp)
@@ -634,7 +826,10 @@ def run_single_fold(
         raise ValueError("Paired study requires the decoupled temporal head and literature-rate SS branch")
     selection = paired.selection_tracks(groups, test_temp, members) if (cfg.paired_study or cfg.reserve_audit) else groups[1]
     teacher, teacher_sha = teacher_input(cfg, teacher_fold_dir, test_temp, data_fp, members)
-    expected_sig = build_protocol_signature(cfg, test_temp, data_fp, members, teacher_sha)
+    donor_bb, backbone_source_sha = backbone_input(cfg, backbone_fold_dir, test_temp, data_fp, members)
+    expected_sig = build_protocol_signature(
+        cfg, test_temp, data_fp, members, teacher_sha, backbone_source_sha
+    )
     if result_path.exists():
         verified = verify_existing_fold_result(result_path, expected_sig)
         if not force:
@@ -666,16 +861,42 @@ def run_single_fold(
         cfg=cfg,
     )
 
-    # 2. Stage A: Train backbone (or distill from teacher)
-    backbone, pre, cnn_stats = train_backbone_stage(
-        cache=cache,
-        train_tracks=train_tracks,
-        val_tracks=selection,
-        train_rate_map=train_rate_map,
-        cfg=cfg,
-        device=device,
-        teacher_checkpoint=teacher,
-    )
+    # 2. Stage A: Train backbone (or distill from teacher, or reuse verified identical-CNN fold backbone)
+    if donor_bb is not None:
+        pre = GPUVisualPreprocessor(use_zscore=cfg.use_zscore, use_aug=cfg.use_aug).to(device)
+        backbone = VisualBackbone(
+            arch=cfg.backbone,
+            unfreeze_from=cfg.unfreeze_from,
+            teacher_source=cfg.teacher_source,
+            pretrained=False,
+        ).to(device)
+        backbone.load_state_dict(donor_bb["state_dict"])
+        backbone.eval()
+        cnn_stats = {
+            "backbone": cfg.backbone,
+            "distilled_from_teacher": False,
+            "reused_backbone": True,
+            "reused_from_fold": str(backbone_fold_dir),
+            "reused_backbone_sha256": backbone_source_sha,
+            "epochs": 0,
+            "steps_per_epoch": 0,
+            "batch_size": cfg.cnn_batch_size,
+            "total_s": 0.0,
+        }
+        print(
+            f"  [CNN REUSED] Verified same-fold backbone {backbone_source_sha[:12]} from {backbone_fold_dir}",
+            flush=True,
+        )
+    else:
+        backbone, pre, cnn_stats = train_backbone_stage(
+            cache=cache,
+            train_tracks=train_tracks,
+            val_tracks=selection,
+            train_rate_map=train_rate_map,
+            cfg=cfg,
+            device=device,
+            teacher_checkpoint=teacher,
+        )
     torch.save(
         {
             "arch": cfg.backbone,
@@ -684,6 +905,9 @@ def run_single_fold(
             "data_fingerprint": data_fp,
             "members": members,
             "teacher_source": cfg.teacher_source,
+            "teacher_sha256": teacher_sha,
+            "backbone_source_sha256": backbone_source_sha,
+            "cnn_signature": backbone_cnn_signature(cfg),
             "feat_dim": backbone.feat_dim,
             "use_zscore": cfg.use_zscore,
             "use_early_sub": cfg.use_early_sub,
@@ -800,9 +1024,18 @@ def run_single_fold(
             alt_heads, alt_stats, expected_sig["protocol_fingerprint"])
 
     # Save calibration bundle (used by export_k230_onnx.py for model_card.json!)
+    train_rate_map_json = {
+        (str(int(t)) if abs(t - round(t)) < 1e-6 else f"{t:g}"): float(v)
+        for t, v in sorted(train_rate_map.items())
+    }
     calibration_bundle = {
         "test_temp_c": test_temp,
         "primary_branch": cfg.thermal_branch,
+        "rate_source": cfg.rate_source,
+        "reference_scale_note": REFERENCE_SCALE_NOTE,
+        "train_rate_map_used": train_rate_map_json,
+        "self_calibrated_train_init": self_cal_init_info,
+        "self_calibrated_post_audit": self_cal_audit,
         "thermal_branches": branch_params,
         "continuous_alarm": alarm,
         "uncertainty_band": uncertainty_model.to_dict(),
@@ -815,11 +1048,16 @@ def run_single_fold(
     # Log unseen test_temp rate extrapolation vs literature ground-truth
     rate_audit = {
         "test_temp_c": test_temp,
-        "true_literature_rate": round(float(SPECIES_RATES_26C[test_temp]), 5),
+        "rate_source": cfg.rate_source,
+        "reference_scale_note": REFERENCE_SCALE_NOTE,
+        "train_rate_map_used": train_rate_map_json,
+        "true_literature_rate": float(SPECIES_RATES_26C[test_temp]),
         "predicted_rates": {
-            bname: round(float(br.predict_rate(test_temp)), 5) for bname, br in thermal_branches.items()
+            bname: float(br.predict_rate(test_temp)) for bname, br in thermal_branches.items()
         },
         "branch_params": branch_params,
+        "self_calibrated_train_init": self_cal_init_info,
+        "self_calibrated_post_audit": self_cal_audit,
         "self_calibrated_audit": self_cal_audit,
     }
     print(
@@ -928,8 +1166,13 @@ def run_single_fold(
         "data_fingerprint": data_fp,
         "members": members,
         "teacher_sha256": teacher_sha,
+        "backbone_source_sha256": backbone_source_sha,
         "artifact_sha256": {name: sha256_path(out_dir / name) for name in ARTIFACTS},
         "alert_rule_spec": ALERT_RULE_SPEC,
+        "distill_scope": cfg.distill_scope,
+        "split_unit": "dataset_name/well_xy",
+        "t_seq_clock_mode": "physical_monotonic",
+        "reference_scale_note": REFERENCE_SCALE_NOTE,
         "exp_name": cfg.exp_name,
         "test_temp_c": test_temp,
         "train_temps_c": train_temps,
@@ -943,8 +1186,10 @@ def run_single_fold(
         "locked_alert_rules": locked_alert_rules,
         "track2_prototype_summary": {
             "num_bins": proto_bank.num_bins,
+            "num_heads": proto_bank.num_heads,
+            "aggregation": "per_head_independent_mean_v1" if proto_bank.head_banks is not None else "single_head_v1",
             "valid_bins": int(proto_bank.valid_bins.sum()),
-            "global_p95_cos_dist": round(proto_bank.global_p95, 5),
+            "global_p95_cos_dist": float(proto_bank.global_p95),
         },
         "cnn_stats": cnn_stats,
         "head_stats": head_stats,
@@ -986,6 +1231,8 @@ def parse_args():
     p.add_argument("--test-temp", required=True, type=float)
     p.add_argument("--device", default="auto")
     p.add_argument("--teacher-fold-dir", type=Path, default=None)
+    p.add_argument("--backbone-fold-dir", type=Path, default=None,
+                   help="Cryptographically verified same-fold donor directory for identical-CNN ablations")
     p.add_argument("--preload-ram", action="store_true")
     p.add_argument("--force", action="store_true")
     # Optional quick overrides (useful for smoke tests or tuning)
@@ -1037,6 +1284,7 @@ def main():
         out_dir=args.out_dir,
         device=device,
         teacher_fold_dir=args.teacher_fold_dir,
+        backbone_fold_dir=args.backbone_fold_dir,
         force=args.force,
     )
 

@@ -241,6 +241,308 @@ class TestCalibration(unittest.TestCase):
             result.pop("continuous_test")
             self.assertFalse(ca.complete(result))
 
+    def test_p02_exact_six_hour_boundary(self):
+        """P02: 59th & 60th 6-min intervals must count within 6h; 61st must not (both f32 & f64)."""
+        p = {"limits": [2.0, 2.0, 1.0], "runs": [3, 3, 3]}
+        for dtype in (np.float32, np.float64):
+            times = (1.0 + np.arange(180, dtype=dtype) * dtype(0.1))
+            for onset_hpf in (4.1, 6.1):
+                start = int(np.searchsorted(times, onset_hpf))
+                normal = ca.Trace("e0", "normal", times, np.zeros((len(times), 3)))
+                for steps_after, expected_within in ((59, 1), (60, 1), (61, 0)):
+                    sc = np.zeros((len(times), 3))
+                    trigger_idx = start + steps_after
+                    # 3 consecutive frames ending exactly at trigger_idx
+                    sc[trigger_idx - 2:trigger_idx + 1, 0] = 3.0
+                    abn = ca.Trace("e0", "arrest_4h", times, sc, start=start, target=0)
+                    res = ca.measure([normal, abn], p)["by_scenario"]["arrest_4h"]
+                    self.assertEqual(res["target_paired"], 1, f"dtype={dtype} onset={onset_hpf} k={steps_after}")
+                    self.assertEqual(res["target_within_6h"], expected_within,
+                                     f"dtype={dtype} onset={onset_hpf} k={steps_after}")
+
+    def test_p29_per_head_permutation_invariance(self):
+        """P29: Independent hidden-unit permutation of head 0 or all 3 heads must not change prototype scores."""
+        import copy
+        import models
+        from stage_candidates import BalancedStageBank
+
+        torch.manual_seed(20261203)
+        rng = np.random.default_rng(16)
+        nets = [models.CausalStageLNGRU(16, 32, 32, 0.0).eval() for _ in range(3)]
+        other = copy.deepcopy(nets)
+
+        def permute_gru(m, perm):
+            g = torch.cat([perm + 32 * i for i in range(3)])
+            with torch.no_grad():
+                for name in ("weight_ih_l0", "weight_hh_l0", "bias_ih_l0", "bias_hh_l0"):
+                    v = getattr(m.gru, name)
+                    vv = v[g]
+                    if name == "weight_hh_l0":
+                        vv = vv[:, perm]
+                    v.copy_(vv)
+                m.head_seq.weight.copy_(m.head_seq.weight[:, perm])
+
+        permute_gru(other[0], torch.randperm(32))
+        t = np.arange(120, dtype=np.float64) / 10.0
+        xs = [rng.normal(size=(120, 16)).astype(np.float32) for _ in range(16)]
+
+        def run_both(cur_nets):
+            out = [ev.predict_ensemble_sequence(cur_nets, x, 26.0, t, torch.device("cpu")) for x in xs]
+            stages = [1.0 + t] * 8
+            sb = models.StagePrototypeBank(bin_width_h=2.0, max_stage_h=42.0).fit([v[2] for v in out[:8]], stages)
+            bb = BalancedStageBank(bin_width_h=2.0, max_stage_h=42.0).fit([v[2] for v in out[:8]], stages)
+            r_sb = np.stack([sb.score(v[2], 1.0 + t) / sb.global_p95 for v in out[8:]])
+            r_bb = np.stack([bb.ratio(v[2], 1.0 + t) for v in out[8:]])
+            return np.stack([v[0] for v in out]), r_sb, r_bb
+
+        u0, sb0, bb0 = run_both(nets)
+        u1, sb1, bb1 = run_both(other)
+        self.assertLess(float(np.max(np.abs(u0 - u1))), 1e-5)
+        self.assertLess(float(np.max(np.abs(sb0 - sb1))), 1e-5)
+        self.assertLess(float(np.max(np.abs(bb0 - bb1))), 1e-5)
+        self.assertEqual(int(np.sum((sb0 > 1.0) != (sb1 > 1.0))), 0)
+        self.assertEqual(int(np.sum((bb0 > 1.0) != (bb1 > 1.0))), 0)
+
+        # Independently permute heads 1 and 2 with DIFFERENT permutations too
+        permute_gru(other[1], torch.randperm(32))
+        permute_gru(other[2], torch.randperm(32))
+        u2, sb2, bb2 = run_both(other)
+        self.assertLess(float(np.max(np.abs(sb0 - sb2))), 1e-5)
+        self.assertLess(float(np.max(np.abs(bb0 - bb2))), 1e-5)
+        self.assertEqual(int(np.sum((sb0 > 1.0) != (sb2 > 1.0))), 0)
+
+    def test_p30_r3_sequence_sampler_bounds_and_clock(self):
+        """P30 + R3 §2.1 & §2.3: Zero speed-warp end-clipping, full coverage when warp off, monotonic clock."""
+        import dataset
+        import random
+        import sys
+
+        class TrackRandom(random.Random):
+            def __init__(self, seed):
+                super().__init__(seed)
+                self.modes = []
+
+            def random(self):
+                v = super().random()
+                if sys._getframe(1).f_code.co_name == "sample_sequence_batch":
+                    self.modes.append(v)
+                return v
+
+        t = np.arange(240, dtype=np.float64) / 10.0
+        for L in (180, 194, 200, 204, 240):
+            e = dict(temp_c=26.0, hpf_init=1.0, L=L, t_elapsed=t[:L],
+                     feat_in=np.arange(L)[:, None].astype(np.float32))
+            r = TrackRandom(20261203)
+            X, _, _, t_seq = dataset.sample_sequence_batch([e], {26.0: 1.0}, 2000, 96, r, feat_noise_std=0.0)
+            modes = np.asarray(r.modes)
+            warp_mask = (modes >= 0.30) & (modes < 0.65)
+            last_counts = (X[warp_mask, :, 0] == (L - 1)).sum(axis=1)
+            self.assertEqual(int(np.sum(last_counts >= 3)), 0, f"L={L} had end-frame repeats >=3")
+            # Physical monotonic clock must strictly advance (no frozen duplicate timestamps)
+            self.assertTrue(np.all(np.diff(t_seq, axis=1) > 0.0))
+
+        # R3 §2.1: anti_step_warp=False must cover late frames (index > 100 on L=240)
+        e240 = dict(temp_c=26.0, hpf_init=1.0, L=240, t_elapsed=t,
+                    feat_in=np.arange(240)[:, None].astype(np.float32))
+        X_nowarp, _, _, _ = dataset.sample_sequence_batch(
+            [e240], {26.0: 1.0}, 500, 96, random.Random(42), anti_step_warp=False, feat_noise_std=0.0
+        )
+        self.assertGreater(int(np.sum(X_nowarp[:, :, 0] > 100)), 10000)
+
+    def test_r4_equal_temperature_remainder_sampling(self):
+        """R4: StageUniformFrameSampler must assign batch_size % n_temps remainders uniformly."""
+        import dataset
+
+        tracks = []
+        temps = [18.0, 21.0, 23.0, 28.0, 30.0, 31.0, 32.0, 33.0, 36.0]
+        g = 0
+        for t in temps:
+            L = 20
+            tracks.append(dataset.EmbryoTrack(
+                embryo_id=f"{t}/0", temp_c=t, date="d", dataset_name="ds", well_xy="XY0",
+                hpf_init=1.0, lo=np.arange(L, dtype=np.int64),
+                hpf=1.0 + np.arange(L, dtype=np.float64) * 0.1,
+                t_elapsed_h=np.arange(L, dtype=np.float64) * 0.1,
+                global_indices=np.arange(g, g + L, dtype=np.int64),
+                npy_key="k.npy", row_indices=np.arange(L, dtype=np.int64),
+            ))
+            g += L
+        sampler = dataset.StageUniformFrameSampler(tracks, {t: 1.0 for t in temps}, seed=20261203)
+        counts = {t: 0 for t in temps}
+        for _ in range(1500):
+            _, _, ts, _ = sampler.sample_batch(96)
+            for tv in ts:
+                counts[float(tv)] += 1
+        vals = list(counts.values())
+        self.assertLess(max(vals) / min(vals), 1.04)
+
+    def test_r3_single_frame_no_early_sub_and_p24_p25_p26(self):
+        """R3 §2.2, P24 self-cal fallback diagnostics, P25 bit-exact thermal replay, P26 non-finite AUC."""
+        import config
+        import models
+        import thermal_models as tm
+
+        # R3 §2.2: single_frame_no_gru disables early baseline subtraction
+        cfg_sf = config.get_ablation_presets()["single_frame_no_gru"]
+        self.assertFalse(cfg_sf.use_early_sub)
+        raw = np.arange(60 * 4, dtype=np.float32).reshape(60, 4)
+        hpf = 1.0 + np.arange(60, dtype=np.float64) * 0.1
+        f1, _, _ = models.compute_causal_delta_features(raw, hpf, use_early_sub=False)
+        raw2 = raw.copy()
+        raw2[:16] += 99.0
+        f2, _, _ = models.compute_causal_delta_features(raw2, hpf, use_early_sub=False)
+        np.testing.assert_array_equal(f1[16:], f2[16:])
+
+        # P24: self-calibrated rate estimator reports fallback & track counts
+        te = np.arange(160, dtype=np.float64) * 0.1
+        e26 = dict(temp_c=26.0, L=160, t_elapsed=te, feat_in=te[:, None].astype(np.float32))
+        e21_bad = dict(temp_c=21.0, L=160, t_elapsed=te, feat_in=(-te)[:, None].astype(np.float32))
+        e21_zero = dict(temp_c=21.0, L=160, t_elapsed=te, feat_in=np.zeros((160, 1), dtype=np.float32))
+        rates, info = tm.estimate_self_calibrated_rates([e26, e21_bad, e21_zero], anchor_temp=26.0)
+        self.assertTrue(info["any_fallback"])
+        d21 = info["per_temp_diagnostics"]["21"]
+        self.assertTrue(d21["used_fallback"])
+        self.assertEqual(d21["n_total_tracks"], 2)
+        self.assertEqual(d21["n_valid_tracks"], 0)
+        self.assertEqual(d21["n_excluded_tracks"], 2)
+        self.assertIsNotNone(d21["fallback_reason"])
+
+        # P25: Sharpe-Schoolfield & EAT & UncertaintyBand bit-exact to_dict -> from_dict roundtrip
+        train_t = [t for t in config.ALL_TEMPS if t != 26.0]
+        train_r = [config.SPECIES_RATES_26C[t] for t in train_t]
+        ss = tm.SharpeSchoolfieldBranch().fit(train_t, train_r, steps=200)
+        ss_rt = tm.SharpeSchoolfieldBranch.from_dict(json.loads(json.dumps(ss.to_dict())))
+        grid = np.arange(240, dtype=np.float64) * 0.1
+        np.testing.assert_array_equal(ss.predict_stage(26.0, grid, 1.0), ss_rt.predict_stage(26.0, grid, 1.0))
+        eat = tm.LinearEATBranch().fit(train_t, train_r)
+        eat_rt = tm.LinearEATBranch.from_dict(json.loads(json.dumps(eat.to_dict())))
+        self.assertEqual(eat.predict_rate(26.0), eat_rt.predict_rate(26.0))
+
+        # P26: ROC-AUC never fabricates 1.0 or 0.5 on NaN/Inf or single-class inputs
+        self.assertIsNone(ev.roc_auc_numpy([0, 1, 1], [0.0, 1.0, float("nan")]))
+        self.assertIsNone(ev.roc_auc_numpy([0, 1], [0.0, float("nan")]))
+        self.assertIsNone(ev.roc_auc_numpy([0, 1], [0.0, float("inf")]))
+        self.assertIsNone(ev.roc_auc_numpy([0, 0], [0.1, 0.9]))
+        st = ev.roc_auc_checked([0, 1, 1], [0.0, 1.0, float("nan")])
+        self.assertFalse(st["evaluable"])
+        self.assertEqual((st["n_raw"], st["n_finite"], st["n_nonfinite"]), (3, 2, 1))
+        self.assertAlmostEqual(ev.roc_auc_numpy([0, 1], [0.1, 0.9]), 1.0)
+
+    def test_p27_p28_onnx_parity_and_config_guards(self):
+        """P27: All 9 parity keys independently checked for finiteness & tolerance; P28: missing calibration rejected."""
+        import export_k230_onnx as exp
+
+        clean = {k: 1e-5 for k in exp.PARITY_METRIC_KEYS}
+        res_ok = exp.verify_parity_metrics(clean, max_tol=5e-4)
+        self.assertTrue(res_ok["passed"])
+        self.assertEqual(res_ok["failed_metrics"], {})
+        for key in exp.PARITY_METRIC_KEYS:
+            for bad_val in (0.02, float("nan"), float("inf"), -1e-4):
+                injected = dict(clean, **{key: bad_val})
+                res_bad = exp.verify_parity_metrics(injected, max_tol=5e-4)
+                self.assertFalse(res_bad["passed"], f"Should fail for {key}={bad_val}")
+                self.assertIn(key, res_bad["failed_metrics"])
+
+        # P28: Missing thermal_calibration.json must raise FileNotFoundError
+        with tempfile.TemporaryDirectory() as td:
+            fdir = Path(td) / "fold"
+            fdir.mkdir()
+            torch.save({"arch": "mobilenet_v2", "feat_dim": 1280, "use_zscore": True, "use_early_sub": False, "state_dict": {}},
+                       fdir / "backbone_best.pt")
+            torch.save({"head_type": "causal_ln_gru", "proj_dim": 128, "hidden_dim": 64, "state_dicts": [{}]},
+                       fdir / "head_best.pt")
+            with self.assertRaises(FileNotFoundError):
+                exp.export_k230_bundle(fdir, Path(td) / "out")
+
+    def test_p01_backbone_reuse_and_r3_count_and_pixel_fp(self):
+        """P01: Donor backbone cryptographic check; R3 §3: pixel digest changes on frame 0 edit & count tampering rejected."""
+        cfg_main = ExperimentConfig(exp_name="ours_nonlinear_temp", reserve_audit=True)
+        cfg_abl = ExperimentConfig(exp_name="no_anti_step_warp", anti_step_warp=False, reserve_audit=True)
+        cfg_bad = ExperimentConfig(exp_name="no_zscore_no_aug", use_zscore=False, use_aug=False, reserve_audit=True)
+        members = dict(train=["a"], val=["b"], selection=["b"], audit=[], test=["c"])
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            p = folder / "backbone_best.pt"
+            ckpt = dict(
+                test_temp=26.0, exp_name="ours_nonlinear_temp", arch="mobilenet_v2",
+                protocol_version=tf.EVAL_PROTOCOL_VERSION, data_fingerprint="dfp",
+                members=members, teacher_sha256=None,
+                cnn_signature=tf.backbone_cnn_signature(cfg_main),
+                state_dict={"w": torch.ones(1)},
+            )
+            torch.save(ckpt, p)
+            sha = tf.sha256_path(p)
+            (folder / "fold_result.json").write_text(json.dumps({"artifact_sha256": {p.name: sha}}))
+            _, got_sha = tf.backbone_input(cfg_abl, folder, 26.0, "dfp", members)
+            self.assertEqual(got_sha, sha)
+            with self.assertRaisesRegex(RuntimeError, "cnn_signature"):
+                tf.backbone_input(cfg_bad, folder, 26.0, "dfp", members)
+
+        # R3 §3: pixel digest inside compute_cache_data_fingerprint changes when frame 0 changes
+        arr = np.full((10, 8, 8, 3), 50, dtype=np.uint8)
+        tr = SimpleNamespace(embryo_id="e0", temp_c=26.0, npy_key="p.npy",
+                             hpf=np.arange(10, dtype=np.float64), t_elapsed_h=np.arange(10, dtype=np.float64),
+                             lo=np.arange(10, dtype=np.int64), row_indices=np.arange(10, dtype=np.int64))
+        c = SimpleNamespace(tracks=[tr], arrays={"p.npy": arr})
+        fp1 = tf.compute_cache_data_fingerprint(c)
+        arr[0, 0, 0, 0] = 51
+        fp2 = tf.compute_cache_data_fingerprint(c)
+        self.assertNotEqual(fp1, fp2)
+
+        # R3 §3: validate_continuous_counts rejects normal_fp > normal_n
+        bad_m = dict(normal_n=1, normal_fp=2, by_scenario={
+            k: dict(n=1, ineligible=0, early=0, clean=1, missed=0, paired=1, target_paired=1,
+                    target_within_6h=1, by_channel={"lag": {"n": 1, "paired": 1}})
+            for k in ca.SPEC["scenarios"]
+        })
+        errs = tf.validate_continuous_counts(bad_m, 1, "test")
+        self.assertTrue(any("normal_fp" in e for e in errs))
+
+    def test_round9_fov_disjoint_split_loto_and_validation(self):
+        """Round 9: Track B split_loto + split_validation keep dataset_name/well_xy strictly disjoint across 4 splits."""
+        import dataset
+        import paired_study
+
+        # Build synthetic multi-FOV tracks across 3 temps, 6 FOVs per temp, 4 embryos per FOV
+        tracks = []
+        by_t = {}
+        for t in (21.0, 26.0, 31.0):
+            by_t[t] = []
+            for f in range(6):
+                for j in range(4):
+                    eid = f"ds_{int(t)}/E{f}_{j}"
+                    tr = dataset.EmbryoTrack(
+                        embryo_id=eid, temp_c=t, date="d", dataset_name=f"ds_{int(t)}", well_xy=f"XY{f:02d}",
+                        hpf_init=1.0, lo=np.arange(20, dtype=np.int64),
+                        hpf=1.0 + np.arange(20, dtype=np.float64) * 0.1,
+                        t_elapsed_h=np.arange(20, dtype=np.float64) * 0.1,
+                        global_indices=np.arange(20, dtype=np.int64),
+                        npy_key=f"p_{int(t)}.npy", row_indices=np.arange(20, dtype=np.int64),
+                    )
+                    tracks.append(tr)
+                    by_t[t].append(tr)
+
+        mock_cache = dataset.MedakaMultimodalCache.__new__(dataset.MedakaMultimodalCache)
+        mock_cache.tracks = tracks
+        mock_cache.tracks_by_temp = by_t
+        mock_cache.available_temps = [21.0, 26.0, 31.0]
+
+        for held in (21.0, 26.0, 31.0):
+            groups = mock_cache.split_loto(test_temp=held, val_frac=0.20, seed=20261203)
+            members = tf.fold_membership(groups, held)
+            sel = paired_study.selection_tracks(groups, held, members)
+            tr_g, va_g, te_g = groups
+            sel_ids = {t.embryo_id for t in sel}
+            aud_ids = set(members["audit"])
+            fov_tr = {f"{t.dataset_name}/{t.well_xy}" for t in tr_g}
+            fov_sel = {f"{t.dataset_name}/{t.well_xy}" for t in va_g if t.embryo_id in sel_ids}
+            fov_aud = {f"{t.dataset_name}/{t.well_xy}" for t in va_g if t.embryo_id in aud_ids}
+            fov_te = {f"{t.dataset_name}/{t.well_xy}" for t in te_g}
+            self.assertTrue(fov_tr and fov_sel and fov_aud and fov_te)
+            for a_set, b_set in ((fov_tr, fov_sel), (fov_tr, fov_aud), (fov_sel, fov_aud),
+                                 (fov_tr, fov_te), (fov_sel, fov_te), (fov_aud, fov_te)):
+                self.assertEqual(a_set & b_set, set())
+
 
 if __name__ == "__main__":
     unittest.main()

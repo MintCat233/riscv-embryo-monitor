@@ -31,7 +31,10 @@ class TinyEncoder(torch.nn.Module):
 
 
 def loader(*args,**kw):
-    return torch.utils.data.DataLoader(*args,**dict(kw,num_workers=0,pin_memory=False))
+    clean = dict(kw, num_workers=0, pin_memory=False)
+    clean.pop("prefetch_factor", None)
+    clean.pop("persistent_workers", None)
+    return torch.utils.data.DataLoader(*args, **clean)
 
 
 def tiny_rows():
@@ -58,21 +61,25 @@ class Tests(unittest.TestCase):
             arrays={}
             with (root/"all_meta.csv").open("w",newline="") as f:
                 w=csv.writer(f)
-                w.writerow(["temp_c","date","dataset_name","embryo_id","lo","hpf","row_idx","npy_file"])
+                w.writerow(["temp_c","date","dataset_name","embryo_id","well_xy","lo","hpf","row_idx","npy_file"])
                 for t,(n,frames) in a.EXPECTED["temperature_counts"].items():
                     file=f"mock_{t}.npy"
                     (root/file).touch()
-                    arrays[file]=np.broadcast_to(np.uint8(0),(frames,224,224,3))
+                    arrays[file]=np.broadcast_to(np.uint8(128),(frames,224,224,3))
                     self.assertEqual(frames%n,0)
                     for i in range(frames):
                         eid,k=divmod(i,frames//n)
-                        w.writerow([t,"mock","mock_"+t,str(eid),1+3*k,1+k*.1,i,file])
+                        w.writerow([t,"mock","mock_"+t,str(eid),f"XY{eid % 6:02d}",1+3*k,1+k*.1,i,file])
             with patch.object(np,"load",side_effect=lambda path,**kw:arrays[path.name]), \
                     patch.object(a,"preflight",return_value={}):
                 audit,_=run.preflight(root,root,False)
             self.assertEqual(len(audit["B"]),10)
-            self.assertEqual({k:len(v) for k,v in audit["B"]["26.0"].items()},
-                             dict(train=333,val=81,selection=51,audit=30,test=47))
+            m26 = audit["B"]["26.0"]
+            self.assertEqual(len(m26["test"]), 47)
+            self.assertEqual(len(m26["train"]) + len(m26["selection"]) + len(m26["audit"]) + len(m26["test"]), 461)
+            self.assertEqual(len(m26["selection"]) + len(m26["audit"]), len(m26["val"]))
+            self.assertGreater(len(m26["selection"]), 0)
+            self.assertGreater(len(m26["audit"]), 0)
             ids=[]
             for m in audit["B"].values():
                 used=m["train"]+m["selection"]+m["audit"]+m["test"]
@@ -124,6 +131,19 @@ class Tests(unittest.TestCase):
                 self.assertEqual(j.upstream.split("/")[-1],j.key.split("/")[-1])
         self.assertEqual(sum("student_mobilenet_distilled" in k for k in keys),10)
         self.assertEqual(sum(k.startswith("A/") and k.endswith("/student") for k in keys),4)
+        # R4: Track A mobile & student must have identical epochs/batch-size/lr-cnn/patience across all 4 folds
+        by_key = {j.key: j for j in jobs}
+        for fold in (*a.DATES, "official"):
+            m_cmd = by_key[f"A/{fold}/mobile"].command
+            s_cmd = by_key[f"A/{fold}/student"].command
+            for flag, expected in (("--epochs", "8"), ("--batch-size", "64"), ("--lr-cnn", "1.5e-4"), ("--patience", "4")):
+                self.assertEqual(m_cmd[m_cmd.index(flag) + 1], expected)
+                self.assertEqual(s_cmd[s_cmd.index(flag) + 1], expected)
+        # R4 P01: 4 identical-CNN B ablations reuse B/ours_nonlinear_temp/{tag} via --backbone-fold-dir
+        for abl in run.SHARED_CNN_ABLATIONS:
+            j = by_key[f"B/{abl}/holdout_26_0C"]
+            self.assertEqual(j.upstream, "B/ours_nonlinear_temp/holdout_26_0C")
+            self.assertIn("--backbone-fold-dir", j.command)
 
     def test_early_baseline_no_lookahead_or_well_mix(self):
         rows=tiny_rows()[:120]
@@ -172,6 +192,69 @@ class Tests(unittest.TestCase):
             self.assertEqual(scores["windows"],80)
             self.assertEqual(len(scores["runs"]),3)
             self.assertEqual(scores["four_frame"]["frame"]["n"],80)
+            # R3 §1 & R5 §1: fixed dt_mode, timing_controls present, strict supervised key match
+            self.assertEqual(scores["dt_mode"], "fixed")
+            self.assertIn("image_raw_dt", scores["timing_controls"])
+            self.assertIn("dt_only_raw", scores["timing_controls"])
+            self.assertTrue(scores["restrict_train_to_window_keys"])
+            # R3 §3 & R7 & R9: dual_train.validate strictly checks predictions.csv, target digest, timing_controls, & macro_f1
+            score_job = cmds["A/210519/student/scores"]
+            held_210519 = [r for r in rows if r["experiment"].startswith("210519")]
+            outer_samples_210519 = a.build_windows(held_210519, a.CONFIG, external_split="test")[0]
+            fake_audit = {
+                "A": {
+                    "outer": {"210519": 80},
+                    "n_official": 80,
+                    "outer_targets_sha256": {"210519": a.outer_targets_digest(outer_samples_210519)},
+                }
+            }
+            run.validate(student / "scores", score_job, fake_audit)
+            # Missing outer_targets_sha256 must fail
+            with self.assertRaisesRegex(RuntimeError, "outer_targets_sha256"):
+                run.validate(student / "scores", score_job, {"A": {"outer": {"210519": 80}, "n_official": 80}})
+            # NaN macro_f1 in metrics.json must fail (IEEE-754 abs(x-nan)>1e-6 bypass prevented!)
+            m_path = student / "scores/metrics.json"
+            orig_m = m_path.read_text()
+            bad_m = json.loads(orig_m)
+            bad_m["streaming"]["track_balanced"]["macro_f1"] = float("nan")
+            m_path.write_text(json.dumps(bad_m))
+            with self.assertRaisesRegex(RuntimeError, "Non-finite"):
+                run.validate(student / "scores", score_job, fake_audit)
+            # Missing timing_controls must fail
+            bad_m2 = json.loads(orig_m)
+            bad_m2.pop("timing_controls")
+            m_path.write_text(json.dumps(bad_m2))
+            with self.assertRaisesRegex(RuntimeError, "timing_controls"):
+                run.validate(student / "scores", score_job, fake_audit)
+            m_path.write_text(orig_m)
+            # Tampering CSV row count, synthetic IDs, or single probability must fail validate()
+            csv_p = student / "scores/predictions.csv"
+            orig_csv = csv_p.read_text()
+            lines_csv = orig_csv.splitlines()
+            csv_p.write_text("\n".join(lines_csv[:-1]) + "\n")
+            with self.assertRaisesRegex(RuntimeError, "row count"):
+                run.validate(student / "scores", score_job, fake_audit)
+            # Header-only CSV must also fail
+            csv_p.write_text(lines_csv[0] + "\n")
+            with self.assertRaisesRegex(RuntimeError, "row count"):
+                run.validate(student / "scores", score_job, fake_audit)
+            # Fabricated track_id must fail outer_targets_sha256
+            fake_id_lines = [lines_csv[0]] + [ln.replace("Normal/", "Synthetic/", 1) for ln in lines_csv[1:]]
+            csv_p.write_text("\n".join(fake_id_lines) + "\n")
+            with self.assertRaisesRegex(RuntimeError, "cached outer split"):
+                run.validate(student / "scores", score_job, fake_audit)
+            # Tampering probabilities (making predictions.csv disagree with metrics.json) must fail
+            tampered = [lines_csv[0]]
+            hdr = lines_csv[0].split(",")
+            sel_i = hdr.index("selected_p")
+            for ln in lines_csv[1:]:
+                parts = ln.split(",")
+                parts[sel_i] = "0.0" if float(parts[sel_i]) >= 0.5 else "1.0"
+                tampered.append(",".join(parts))
+            csv_p.write_text("\n".join(tampered) + "\n")
+            with self.assertRaisesRegex(RuntimeError, "does not match winner|recomputation mismatch"):
+                run.validate(student / "scores", score_job, fake_audit)
+            csv_p.write_text(orig_csv)
             bad=torch.load(teacher/"best.pt",weights_only=True)
             bad["split_tracks"]["inner_train_wells"].pop()
             torch.save(bad,teacher/"best.pt")
@@ -206,10 +289,16 @@ class Tests(unittest.TestCase):
             p.write_text(header+"a,a,0,1,0\nb,b,1,0,1\nc,c,0,0,0\nd,d,1,1,1\n")
             j=joint_metrics(p)
             self.assertEqual((j["normal"],j["fp"],j["tp"],j["both"]),(2,1,2,1))
-            for content in ("a,b,0,0,0\n","a,a,0,1,0\na,a,1,1,0\n"):
+            self.assertEqual(j["joint_row_count"], 4)
+            self.assertEqual(len(j["joint_csv_sha256"]), 64)
+            for content in ("a,b,0,0,0\n","a,a,0,1,0\na,a,1,1,0\n","synth,synth,1,1,0\n"):
                 p.write_text(header+content)
                 with self.assertRaises(ValueError):
                     joint_metrics(p)
+            # require_manifest enforces companion provenance manifest
+            p.write_text(header+"a,a,0,1,0\nb,b,1,0,1\n")
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                joint_metrics(p, require_manifest=True)
 
     def test_aggregate_92_stages(self):
         with TemporaryDirectory() as td:
@@ -232,11 +321,135 @@ class Tests(unittest.TestCase):
                     if name=="student_mobilenet_distilled":
                         item=dict(reference=m,locked=m,audit_status="needs_review",visual=dict(clock_mae_h=1.))
                         run.write(d/"paired_results.json",{k:item for k in run.paired_study.ARMS})
-            report(root,jobs,None)
+            report(root,jobs,None,core_only=False,manifest_fingerprint="abcd1234",expected_task_count=92)
             r=json.loads((root/"dual_summary.json").read_text())
+            self.assertEqual(r["run_mode"], "full_92")
+            self.assertEqual(r["expected_task_count"], 92)
+            self.assertEqual(r["manifest_fingerprint"], "abcd1234")
             self.assertEqual(len(r["lodo"]),3)
             self.assertEqual(r["paired_totals"]["combined"]["locked"]["normal_n"],20)
+            # R4: 9-fold out-of-dev summary excludes 26C (20 - 2 = 18)
+            self.assertEqual(r["paired_totals_excl_26C"]["combined"]["locked"]["normal_n"],18)
+            self.assertEqual(r["temperature_summary_all"]["ours_nonlinear_temp"]["completed_folds"], 10)
+            self.assertEqual(r["temperature_summary_excl_26C"]["ours_nonlinear_temp"]["completed_folds"], 9)
             self.assertIsNone(r["joint"])
+            # R5 §4: core_only produces distinct run_mode and distinct report title/file
+            core_jobs = run.plan(root, root, root, core=True)
+            core_md = report(root, core_jobs, None, core_only=True, expected_task_count=54)
+            self.assertEqual(core_md.name, "双轨核心精简训练报告.md")
+            self.assertIn("54 项，非全量 92 项", core_md.read_text())
+            r_core = json.loads((root/"dual_summary.json").read_text())
+            self.assertEqual(r_core["run_mode"], "core_only_54")
+
+    def test_p31_partial_init_recovery_and_p34_weights_fp_and_zero_cache(self):
+        """P31 recovery from splits.json only, P34 external weights in fingerprint, R3 §3 zero pixel check."""
+        audit = {"A": {"outer": {"210519": 1}}, "B": {"26.0": {"train": ["a"]}}}
+        with TemporaryDirectory() as td:
+            out = Path(td)
+            (out / ".dual.lock").touch()
+            # Clean empty dir
+            self.assertFalse(run.check_or_recover_init_dir(out, audit, False))
+            # Sole matching splits.json recovers cleanly
+            run.write(out / "splits.json", audit)
+            self.assertFalse(run.check_or_recover_init_dir(out, audit, False))
+            # Mismatched splits.json is refused
+            run.write(out / "splits.json", {"A": {}, "B": {}})
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                run.check_or_recover_init_dir(out, audit, False)
+            # Foreign file is refused
+            run.write(out / "splits.json", audit)
+            (out / "foreign.txt").write_text("x")
+            with self.assertRaisesRegex(RuntimeError, "unexpected files"):
+                run.check_or_recover_init_dir(out, audit, False)
+
+            # P34: pretrained weights SHA-256 sensitivity
+            hub = Path(td) / "hub"
+            hub.mkdir()
+            for fname in run.PRETRAINED_WEIGHT_FILES:
+                (hub / fname).write_bytes(b"weight-v1-" + fname.encode())
+            w1 = run.pretrained_weights_sha256(hub)
+            self.assertTrue(all(len(v) == 64 for v in w1.values()))
+            (hub / run.PRETRAINED_WEIGHT_FILES[0]).write_bytes(b"weight-v2")
+            w2 = run.pretrained_weights_sha256(hub)
+            self.assertNotEqual(w1, w2)
+
+            # R3 §3: track_a.read_cache rejects all-zero 224x224 pixel arrays and accepts non-zero ones
+            ac_root = Path(td) / "a_zero"
+            ac = ac_root / "train_pixels"
+            ac.mkdir(parents=True)
+            (ac / "rows.json").write_text(json.dumps(tiny_rows()[:10]))
+            np.save(ac / "pixels.npy", np.zeros((10, 224, 224, 3), dtype=np.uint8))
+            with self.assertRaisesRegex(ValueError, "All-zero"):
+                a.read_cache(ac_root, "train")
+            np.save(ac / "pixels.npy", np.full((10, 224, 224, 3), 42, dtype=np.uint8))
+            self.assertEqual(len(a.read_cache(ac_root, "train")), 10)
+
+            # Round 9: exhaustive zero-frame detection catches single black frame 1/1000
+            arr_1k = np.ones((1000, 2, 2), dtype=np.uint8)
+            arr_1k[1] = 0
+            with self.assertRaisesRegex(ValueError, "index 1"):
+                a._check_nonzero_images(arr_1k, Path(td))
+
+            # Round 9: verify_pretrained_weights rejects empty/wrong hub dir
+            with self.assertRaisesRegex(RuntimeError, "Pretrained weight verification failed"):
+                run.verify_pretrained_weights(hub)
+
+            # Round 9: _safe_loader_kwargs under 2 GiB shm sets prefetch_factor=1 with num_workers>0,
+            # and test_dual loader() stays compatible when forcing num_workers=0
+            import os
+            real_statvfs = os.statvfs
+            def fake_2g_shm(path):
+                if str(path) == "/dev/shm":
+                    return SimpleNamespace(f_bavail=524288, f_frsize=4096)
+                return real_statvfs(path)
+            with patch.object(os, "statvfs", fake_2g_shm):
+                kw4 = tv._safe_loader_kwargs(frames=4, batch_size=64, max_workers=8)
+                kw8 = tv._safe_loader_kwargs(frames=8, batch_size=64, max_workers=8)
+                self.assertGreater(kw4["num_workers"], 0)
+                self.assertEqual(kw4["prefetch_factor"], 1)
+                self.assertLessEqual(kw8["num_workers"], 4)
+                self.assertEqual(kw8["prefetch_factor"], 1)
+                dl = loader(torch.utils.data.TensorDataset(torch.zeros(4, 2)), batch_size=2, **kw4)
+                self.assertEqual(dl.num_workers, 0)
+
+            # Round 9: Track B validate() rejects missing_alarm, wrong_audit_id, and invalid_channel (n=0, paired=1)
+            b_dir = Path(td) / "b_probe"
+            b_dir.mkdir()
+            b_members = {"train": ["tr"], "test": ["te"], "selection": ["s"], "audit": ["a"], "val": ["s", "a"]}
+            b_audit = {"B": {"26.0": b_members}}
+            valid_m = dict(
+                normal_n=1, normal_fp=0,
+                by_scenario={
+                    k: dict(n=1, ineligible=0, early=0, clean=1, missed=0, paired=1,
+                            target_paired=1, target_within_6h=1, by_channel={"lag": {"n": 1, "paired": 1}})
+                    for k in SPEC["scenarios"]
+                },
+            )
+            base_obj = dict(
+                members=b_members, exp_name="ours_nonlinear_temp", protocol_version=run.EVAL_PROTOCOL_VERSION,
+                test_temp_c=26.0, continuous_test=dict(reference=valid_m, locked=valid_m),
+            )
+            b_job = run.Job("B/ours_nonlinear_temp/holdout_26_0C", (), ())
+            # Case 1: missing continuous_alarm
+            (b_dir / "fold_result.json").write_text(json.dumps(base_obj))
+            with self.assertRaises(RuntimeError):
+                run.validate(b_dir, b_job, b_audit)
+            # Case 2: wrong audit_id (uses train id 'tr')
+            obj2 = dict(base_obj, continuous_alarm=dict(spec=SPEC, profile={"runs": [3, 3, 3], "limits": [2, 2, 1]},
+                                                        fit_ids=["s"], audit_ids=["tr"], audit=valid_m, status="audit_passed"))
+            (b_dir / "fold_result.json").write_text(json.dumps(obj2))
+            with self.assertRaisesRegex(RuntimeError, "fit_ids/audit_ids"):
+                run.validate(b_dir, b_job, b_audit)
+            # Case 3: invalid per-channel counts (n=0, paired=1)
+            bad_ch_m = json.loads(json.dumps(valid_m))
+            for sc in bad_ch_m["by_scenario"].values():
+                sc["by_channel"] = {"lag": {"n": 0, "paired": 1}, "advance": {"n": 1, "paired": 0}}
+            obj3 = dict(base_obj, continuous_test=dict(reference=bad_ch_m, locked=bad_ch_m),
+                        continuous_alarm=dict(spec=SPEC, profile={"runs": [3, 3, 3], "limits": [2, 2, 1]},
+                                              fit_ids=["s"], audit_ids=["a"], audit=bad_ch_m, status="audit_passed"))
+            (b_dir / "fold_result.json").write_text(json.dumps(obj3))
+            with self.assertRaisesRegex(RuntimeError, "invalid channel counts"):
+                run.validate(b_dir, b_job, b_audit)
 
 
 if __name__=="__main__":

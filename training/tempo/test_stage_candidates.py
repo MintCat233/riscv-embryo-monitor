@@ -83,6 +83,15 @@ class TestCandidates(unittest.TestCase):
         cache.records[5].row_idx = 3
         with self.assertRaisesRegex(ValueError, "Repeated"):
             check_cache(cache)
+        # R3 §3: check_cache must reject all-zero uint8 pixel arrays
+        tr_ok = SimpleNamespace(embryo_id="a", hpf=1 + np.arange(20) / 10.)
+        zero_cache = SimpleNamespace(records=[row(i) for i in range(20)], tracks=[tr_ok],
+                                     arrays={"a.npy": np.zeros((20, 8, 8, 3), dtype=np.uint8)})
+        with self.assertRaisesRegex(ValueError, "All-zero"):
+            check_cache(zero_cache)
+        nz_cache = SimpleNamespace(records=[row(i) for i in range(20)], tracks=[tr_ok],
+                                   arrays={"a.npy": np.full((20, 8, 8, 3), 12, dtype=np.uint8)})
+        check_cache(nz_cache)
 
     def test_launcher_matches_teacher_and_budget(self):
         main = plan(Path("out"), 26., False)

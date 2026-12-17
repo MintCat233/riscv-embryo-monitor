@@ -83,9 +83,16 @@ class LinearEATBranch(BaseThermalBranch):
     def to_dict(self) -> dict:
         return {
             "type": "eat_linear",
-            "slope_a_per_C": round(self.slope_a, 6),
-            "T0_c": round(self.t0_c, 4),
+            "slope_a_per_C": float(self.slope_a),
+            "T0_c": float(self.t0_c),
         }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "LinearEATBranch":
+        br = cls()
+        br.slope_a = float(d["slope_a_per_C"])
+        br.t0_c = float(d["T0_c"])
+        return br
 
 
 class SharpeSchoolfieldBranch(BaseThermalBranch):
@@ -183,13 +190,23 @@ class SharpeSchoolfieldBranch(BaseThermalBranch):
     def to_dict(self) -> dict:
         return {
             "type": "sharpe_schoolfield",
-            "r_ref": round(self.r_ref, 6),
-            "Ea_eV": round(self.ea_ev, 6),
-            "Eh_eV": round(self.eh_ev, 6),
-            "Th_C": round(self.th_c, 4),
-            "T_ref_K": self.t_ref_k,
-            "kB_eV_per_K": KB_EV_PER_K,
+            "r_ref": float(self.r_ref),
+            "Ea_eV": float(self.ea_ev),
+            "Eh_eV": float(self.eh_ev),
+            "Th_C": float(self.th_c),
+            "T_ref_K": float(self.t_ref_k),
+            "kB_eV_per_K": float(KB_EV_PER_K),
         }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SharpeSchoolfieldBranch":
+        br = cls()
+        br.r_ref = float(d["r_ref"])
+        br.ea_ev = float(d["Ea_eV"])
+        br.eh_ev = float(d["Eh_eV"])
+        br.th_c = float(d["Th_C"])
+        br.t_ref_k = float(d.get("T_ref_K", T_REF_K))
+        return br
 
 
 class ConcaveSplineMLPBranch(BaseThermalBranch):
@@ -248,7 +265,7 @@ class ConcaveSplineMLPBranch(BaseThermalBranch):
         return {
             "type": "mlp_spline",
             "hidden": self.hidden,
-            "rate_lut": {str(int(t)): round(self.predict_rate(t), 5) for t in grid_temps},
+            "rate_lut": {str(int(t)): float(self.predict_rate(t)) for t in grid_temps},
         }
 
 
@@ -299,11 +316,19 @@ class UncertaintyBandModel:
 
     def to_dict(self) -> dict:
         return {
-            "sigma_min": round(self.sigma_min, 4),
-            "c0": round(self.c0, 6),
-            "c1_stage_per_24h": round(self.c1, 6),
-            "c2_temp_per_10C": round(self.c2, 6),
+            "sigma_min": float(self.sigma_min),
+            "c0": float(self.c0),
+            "c1_stage_per_24h": float(self.c1),
+            "c2_temp_per_10C": float(self.c2),
         }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "UncertaintyBandModel":
+        m = cls(sigma_min=float(d["sigma_min"]))
+        m.c0 = float(d["c0"])
+        m.c1 = float(d["c1_stage_per_24h"])
+        m.c2 = float(d["c2_temp_per_10C"])
+        return m
 
 
 def fit_all_thermal_branches(
@@ -365,14 +390,30 @@ def estimate_self_calibrated_rates(
     # Estimate relative slope for each training temperature within overlapping developmental range
     max_anchor_t = float(np.percentile(y_a, 90))
     rates: Dict[float, float] = {}
-    raw_slopes: Dict[str, float] = {}
+    pre_norm_rates: Dict[str, float] = {}
+    per_temp_diagnostics: Dict[str, dict] = {}
+    any_fallback = False
     for t in temps:
+        t_key = str(int(t)) if abs(t - round(t)) < 1e-6 else f"{t:g}"
+        tracks_t = by_t[t]
+        n_total = len(tracks_t)
         if abs(t - anchor_temp) < 1e-6:
             rates[t] = float(anchor_rate)
-            raw_slopes[str(int(t))] = round(float(anchor_rate), 4)
+            pre_norm_rates[t_key] = float(rates[t])
+            per_temp_diagnostics[t_key] = {
+                "n_total_tracks": n_total,
+                "n_valid_tracks": n_total,
+                "n_excluded_tracks": 0,
+                "used_fallback": False,
+                "fallback_reason": None,
+                "raw_median_slope": float(anchor_rate),
+                "pre_norm_rate": float(rates[t]),
+            }
             continue
         slopes = []
-        for e in by_t[t]:
+        n_short = 0
+        n_nonpos = 0
+        for e in tracks_t:
             Xf = np.concatenate([e["feat_in"].astype(np.float64), np.ones((e["L"], 1), dtype=np.float64)], axis=1)
             pred_t = Xf @ w
             # Use frames where predicted stage stays inside anchor's reliable dynamic range
@@ -381,25 +422,59 @@ def estimate_self_calibrated_rates(
             if m.sum() < 8:
                 m = te >= 1.0
             if m.sum() >= 5:
-                # Zero-intercept / OLS slope through early origin
                 xm, ym = te[m], pred_t[m]
                 slope = float(np.sum((xm - xm.mean()) * (ym - ym.mean())) / max(np.sum((xm - xm.mean()) ** 2), 1e-6))
                 if slope > 0.05:
                     slopes.append(slope)
-        med = float(np.median(slopes)) if slopes else 1.0
+                else:
+                    n_nonpos += 1
+            else:
+                n_short += 1
+        used_fallback = len(slopes) == 0
+        fallback_reason = None
+        if used_fallback:
+            any_fallback = True
+            fallback_reason = (
+                f"no_valid_positive_slope_gt_0.05 (n_total={n_total}, n_nonpos={n_nonpos}, n_short={n_short}); "
+                "defaulted_to_1.0"
+            )
+            med = 1.0
+        else:
+            med = float(np.median(slopes))
         rates[t] = float(np.clip(med * anchor_rate, 0.15, 2.5))
-        raw_slopes[str(int(t))] = round(rates[t], 4)
+        pre_norm_rates[t_key] = float(rates[t])
+        per_temp_diagnostics[t_key] = {
+            "n_total_tracks": n_total,
+            "n_valid_tracks": len(slopes),
+            "n_excluded_tracks": n_total - len(slopes),
+            "used_fallback": used_fallback,
+            "fallback_reason": fallback_reason,
+            "raw_median_slope": float(med) if not used_fallback else None,
+            "pre_norm_rate": float(rates[t]),
+        }
 
     # Re-normalize into canonical 26.0 C equivalent clock units using fitted Sharpe-Schoolfield
+    renorm_factor = 1.0
     if len(temps) >= 2 and abs(anchor_temp - 26.0) > 1e-4:
         ss_tmp = SharpeSchoolfieldBranch().fit(temps, [rates[t] for t in temps], steps=400)
-        r26 = max(0.15, ss_tmp.predict_rate(26.0))
-        rates = {t: float(np.clip(rates[t] / r26, 0.15, 2.5)) for t in temps}
-        raw_slopes = {str(int(t)): round(rates[t], 4) for t in temps}
+        renorm_factor = float(max(0.15, ss_tmp.predict_rate(26.0)))
+        rates = {t: float(np.clip(rates[t] / renorm_factor, 0.15, 2.5)) for t in temps}
+
+    post_norm_rates = {
+        (str(int(t)) if abs(t - round(t)) < 1e-6 else f"{t:g}"): float(rates[t])
+        for t in temps
+    }
+    for t_key, diag in per_temp_diagnostics.items():
+        diag["post_norm_rate"] = post_norm_rates[t_key]
 
     info = {
-        "anchor_temp_c": anchor_temp,
-        "anchor_rate": anchor_rate,
-        "estimated_train_rates": raw_slopes,
+        "anchor_temp_c": float(anchor_temp),
+        "anchor_rate": float(anchor_rate),
+        "renormalization_r26_factor": float(renorm_factor),
+        "any_fallback": bool(any_fallback),
+        "pre_norm_rates": pre_norm_rates,
+        "post_norm_rates": post_norm_rates,
+        "estimated_train_rates": post_norm_rates,
+        "per_temp_diagnostics": per_temp_diagnostics,
     }
     return rates, info

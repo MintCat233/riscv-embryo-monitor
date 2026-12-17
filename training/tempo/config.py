@@ -38,6 +38,13 @@ SPECIES_RATES_26C: Dict[float, float] = {
     for t, slope in PUBLISHED_SLOPES_TOULANY2023.items()
 }
 
+REFERENCE_SCALE_NOTE: str = (
+    "Published Toulany et al. (Nature Methods, 2023) developmental tempo slopes are normalized by the "
+    "published 26.0 C canonical constant (0.842) before selecting training temperatures. Accordingly, "
+    "the 26.0 C holdout fold withholds 26.0 C embryo images while retaining the fixed literature scale; "
+    "fully rate-blind generalization is evaluated separately via ours_self_calibrated."
+)
+
 
 def temp_to_tag(temp_c: float) -> str:
     """Convert float temperature (e.g., 26.0) to cache file tag '26_0'."""
@@ -88,9 +95,12 @@ class ExperimentConfig:
     head_seeds: List[int] = field(default_factory=lambda: [20261203, 20261204, 20261205])
 
     # Distillation hyperparameters (when teacher_fold_dir is provided)
+    # Scope: Stage-A visual backbone stage prediction + cosine feature distillation only;
+    # temporal heads are trained independently on frozen student features (kd_head_alpha=0.0).
     kd_stage_alpha: float = 0.4
     kd_feat_beta: float = 0.5
-    kd_head_alpha: float = 0.35
+    kd_head_alpha: float = 0.0
+    distill_scope: str = "backbone_stage_and_features_only"
 
     # Track-2 morphological prototype bank
     proto_bin_width_h: float = 2.0
@@ -178,7 +188,7 @@ def get_ablation_presets() -> Dict[str, ExperimentConfig]:
             thermal_branch="sharpe_schoolfield",
             use_zscore=True,
             use_aug=True,
-            use_early_sub=True,
+            use_early_sub=False,
             anti_step_warp=True,
             stage_uniform_sampling=True,
             aux_frame_loss_weight=0.0,

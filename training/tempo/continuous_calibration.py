@@ -8,7 +8,8 @@ from evaluation import STRESS_TEST_TYPES, predict_ensemble_sequence, scenario_cl
 
 CHANNELS = ("lag", "advance", "prototype")
 SPEC = {
-    "version": "continuous_v3",
+    "version": "continuous_v5_fov_exact6h_perhead",
+    "split_unit": "dataset_name/well_xy",
     "clock": "fitted_primary_branch_only",
     "scenarios": list(STRESS_TEST_TYPES),
     "warmup_hpf": 2.0,
@@ -18,6 +19,7 @@ SPEC = {
     "quantile_method": "lower",
     "audit_stride": 3,
     "timely_h": 6.0,
+    "timely_comparison": "exact_integer_seconds",
     "seed": 20261216,
 }
 
@@ -32,8 +34,16 @@ class Trace:
     target: int = 0
 
 
+def _fov_group_key(e):
+    well = str(e.get("well_xy") or "").strip()
+    if well:
+        ds = str(e.get("dataset_name") or "").strip()
+        return f"{ds}/{well}" if ds else well
+    return str(e["embryo_id"])
+
+
 def split_validation(val, train_temps, held_out):
-    """Split whole embryos within each training temperature before generating scenarios."""
+    """Split whole FOVs (`dataset_name/well_xy`) within each training temperature before generating scenarios."""
     groups = {float(t): [] for t in train_temps}
     seen = set()
     if held_out in groups:
@@ -46,12 +56,18 @@ def split_validation(val, train_temps, held_out):
         groups[e["temp_c"]].append(e)
     fit, audit = [], []
     for t, group in sorted(groups.items()):
-        if len(group) < 2:
-            raise ValueError(f"Need two distinct validation donors at {t} C")
-        group.sort(key=lambda e: hashlib.sha256(
-            f"{SPEC['seed']}/{e['embryo_id']}".encode()).digest())
-        for i, e in enumerate(group):
-            (audit if i % SPEC["audit_stride"] == 0 else fit).append(e)
+        by_fov = {}
+        for e in group:
+            by_fov.setdefault(_fov_group_key(e), []).append(e)
+        if len(by_fov) < 2:
+            raise ValueError(f"Need two distinct validation FOV/donor groups at {t} C")
+        fov_keys = sorted(
+            by_fov.keys(),
+            key=lambda fk: hashlib.sha256(f"{SPEC['seed']}/{fk}".encode()).digest(),
+        )
+        for i, fk in enumerate(fov_keys):
+            members = sorted(by_fov[fk], key=lambda e: e["embryo_id"])
+            (audit if i % SPEC["audit_stride"] == 0 else fit).extend(members)
     return fit, audit
 
 
@@ -59,7 +75,7 @@ def traces(embryos, models, branch, bank, device):
     """One normal trajectory and ten paired replays. The clock never uses reference rates."""
     rows = []
     for e in embryos:
-        times = np.asarray(e["t_hpf"])
+        times = np.asarray(e["t_hpf"], dtype=np.float64)
         if len(times) != e["L"] or not np.isfinite(times).all() or np.any(np.diff(times) <= 0):
             raise ValueError(f"Invalid timestamps: {e['embryo_id']}")
         warm = int(np.searchsorted(times, SPEC["warmup_hpf"]))
@@ -176,10 +192,12 @@ def measure(rows, profile):
                 stats["paired"] += int(first < control)
                 target = hit[1 + r.target]
                 if target < control:
-                    delay = float(r.times[target] - r.times[r.start])
+                    delay_sec = int(round((float(r.times[target]) - float(r.times[r.start])) * 3600.0))
+                    timely_sec = int(round(float(SPEC["timely_h"]) * 3600.0))
+                    delay = delay_sec / 3600.0
                     delays.append(delay)
                     stats["target_paired"] += 1
-                    stats["target_within_6h"] += int(delay <= SPEC["timely_h"])
+                    stats["target_within_6h"] += int(delay_sec <= timely_sec)
                     detail["paired"] += 1
         stats["median_target_delay_h"] = float(np.median(delays)) if delays else None
         out["by_scenario"][kind] = stats

@@ -336,25 +336,61 @@ class StagePrototypeBank:
     Computes stage-binned L2-normalized normal prototypes mu_b in state space z_t
     strictly on training-fold normal embryos, and scores each test frame by
     cosine distance `proto_cos_dist = 1.0 - dot(z_t, mu_b)`.
-    Sensitive to unseen morphological anomalies even when developmental tempo is unchanged!
+
+    Supports both single-head states `[L, H]` and multi-head ensemble states `[L, K, H]`.
+    For multi-head ensembles, each head fits its own independent bank in its own hidden space
+    and per-head cosine distances are averaged — guaranteeing exact invariance to arbitrary
+    hidden-unit permutations (or orthogonal basis changes) of each head independently.
     """
 
     def __init__(self, bin_width_h: float = 2.0, max_stage_h: float = 42.0):
         self.bin_width_h = float(bin_width_h)
         self.max_stage_h = float(max_stage_h)
         self.num_bins = int(np.ceil(self.max_stage_h / self.bin_width_h))
-        self.prototypes: Optional[np.ndarray] = None     # [B, H] float32
+        self.prototypes: Optional[np.ndarray] = None     # [B, H] (single) or [K, B, H] (multi-head)
         self.valid_bins: Optional[np.ndarray] = None     # [B] bool
         self.bin_p95: Optional[np.ndarray] = None        # [B] float32
         self.global_p95: float = 0.25
+        self.head_banks: Optional[List["StagePrototypeBank"]] = None
+        self.num_heads: int = 1
 
     def _stage_to_bin(self, stages: np.ndarray) -> np.ndarray:
         idx = np.floor(np.clip(stages, 0.0, self.max_stage_h - 1e-4) / self.bin_width_h).astype(np.int64)
         return np.clip(idx, 0, self.num_bins - 1)
 
     def fit(self, states_list: List[np.ndarray], stages_list: List[np.ndarray]):
-        H = states_list[0].shape[-1]
-        z_all = np.concatenate(states_list, axis=0).astype(np.float32)
+        first = np.asarray(states_list[0], dtype=np.float32)
+        if first.ndim == 3:
+            k_heads = int(first.shape[1])
+            self.num_heads = k_heads
+            self.head_banks = [
+                StagePrototypeBank(self.bin_width_h, self.max_stage_h).fit(
+                    [np.asarray(z, dtype=np.float32)[:, k, :] for z in states_list],
+                    stages_list,
+                )
+                for k in range(k_heads)
+            ]
+            self.prototypes = np.stack([hb.prototypes for hb in self.head_banks], axis=0)
+            self.valid_bins = self.head_banks[0].valid_bins.copy()
+            s_all = np.concatenate(stages_list, axis=0).astype(np.float32)
+            bins = self._stage_to_bin(s_all)
+            d_all = np.concatenate(
+                [self.score(np.asarray(z, dtype=np.float32), s) for z, s in zip(states_list, stages_list)],
+                axis=0,
+            )
+            self.global_p95 = float(np.percentile(d_all, 95))
+            p95 = np.full(self.num_bins, self.global_p95, dtype=np.float32)
+            for b in range(self.num_bins):
+                m = bins == b
+                if np.sum(m) >= 10:
+                    p95[b] = float(np.percentile(d_all[m], 95))
+            self.bin_p95 = p95
+            return self
+
+        self.head_banks = None
+        self.num_heads = 1
+        H = first.shape[-1]
+        z_all = np.concatenate([np.asarray(z, dtype=np.float32) for z in states_list], axis=0)
         s_all = np.concatenate(stages_list, axis=0).astype(np.float32)
         norms = np.maximum(np.linalg.norm(z_all, axis=-1, keepdims=True), 1e-6)
         z_all = z_all / norms
@@ -396,7 +432,15 @@ class StagePrototypeBank:
         return self
 
     def score(self, states: np.ndarray, ref_stages: np.ndarray) -> np.ndarray:
-        """Compute per-frame proto_cos_dist = 1 - cos(z_t, mu_{bin(s_t)})."""
+        """Compute per-frame proto_cos_dist (averaged across independent head banks if multi-head)."""
+        if self.head_banks is not None:
+            z = np.asarray(states, dtype=np.float32)
+            if z.ndim != 3 or z.shape[1] != len(self.head_banks):
+                raise ValueError(
+                    f"Expected multi-head states [L, {len(self.head_banks)}, H], got shape {z.shape}"
+                )
+            per_head = [hb.score(z[:, k, :], ref_stages) for k, hb in enumerate(self.head_banks)]
+            return np.mean(per_head, axis=0).astype(np.float32)
         if self.prototypes is None:
             raise RuntimeError("StagePrototypeBank must be fitted before score().")
         z = np.asarray(states, dtype=np.float32)
@@ -407,12 +451,18 @@ class StagePrototypeBank:
         return np.clip(1.0 - cos_sim, 0.0, 2.0).astype(np.float32)
 
     def to_dict(self) -> dict:
-        return {
-            "bin_width_h": self.bin_width_h,
-            "max_stage_h": self.max_stage_h,
-            "num_bins": self.num_bins,
-            "global_p95_cos_dist": round(self.global_p95, 5),
+        out = {
+            "bin_width_h": float(self.bin_width_h),
+            "max_stage_h": float(self.max_stage_h),
+            "num_bins": int(self.num_bins),
+            "num_heads": int(self.num_heads),
+            "aggregation": "per_head_independent_mean_v1" if self.head_banks is not None else "single_head_v1",
+            "global_p95_cos_dist": float(self.global_p95),
             "valid_bin_count": int(self.valid_bins.sum()) if self.valid_bins is not None else 0,
-            "prototypes": np.round(self.prototypes, 5).tolist() if self.prototypes is not None else [],
-            "bin_p95": np.round(self.bin_p95, 5).tolist() if self.bin_p95 is not None else [],
+            "bin_p95": self.bin_p95.astype(float).tolist() if self.bin_p95 is not None else [],
         }
+        if self.head_banks is not None:
+            out["per_head_banks"] = [hb.to_dict() for hb in self.head_banks]
+        else:
+            out["prototypes"] = self.prototypes.astype(float).tolist() if self.prototypes is not None else []
+        return out

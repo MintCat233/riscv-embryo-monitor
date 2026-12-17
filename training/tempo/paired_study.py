@@ -21,12 +21,32 @@ def enabled(cfg):
 
 
 def selection_tracks(groups, held_out, members):
-    train, val, _ = groups
-    rows = [dict(embryo_id=t.embryo_id, temp_c=t.temp_c) for t in val]
+    train, val, test = groups
+    rows = [
+        dict(
+            embryo_id=t.embryo_id,
+            temp_c=t.temp_c,
+            dataset_name=getattr(t, "dataset_name", ""),
+            well_xy=getattr(t, "well_xy", ""),
+        )
+        for t in val
+    ]
     fit, audit = ca.split_validation(rows, {t.temp_c for t in train}, held_out)
     members["selection"] = sorted(e["embryo_id"] for e in fit)
     members["audit"] = sorted(e["embryo_id"] for e in audit)
-    return [t for t in val if t.embryo_id in members["selection"]]
+    sel_set = set(members["selection"])
+    aud_set = set(members["audit"])
+    if all(bool(getattr(t, "well_xy", "")) for t in (*train, *val, *test)):
+        def _fovs(ts):
+            return {f"{getattr(t, 'dataset_name', '')}/{t.well_xy}" for t in ts}
+        tr_f = _fovs(train)
+        sel_f = _fovs([t for t in val if t.embryo_id in sel_set])
+        aud_f = _fovs([t for t in val if t.embryo_id in aud_set])
+        te_f = _fovs(test)
+        for a, b in ((tr_f, sel_f), (tr_f, aud_f), (sel_f, aud_f), (tr_f, te_f), (sel_f, te_f), (aud_f, te_f)):
+            if a & b:
+                raise ValueError(f"Shared microscope FOV well_xy across splits: {sorted(a & b)[:4]}")
+    return [t for t in val if t.embryo_id in sel_set]
 
 
 def save_json(path, obj):

@@ -27,6 +27,27 @@ def check_cache(cache):
         intervals = np.diff(tr.hpf)
         if len(intervals) < 10 or not np.allclose(intervals, .1, atol=2e-4, rtol=0):
             raise ValueError(f"Expected six-minute observations: {tr.embryo_id}")
+    for npy_key, arr in sorted(cache.arrays.items()):
+        if isinstance(arr, np.ndarray) and arr.ndim >= 2:
+            n = int(len(arr))
+            if n == 0:
+                raise ValueError(f"Empty pixel array: {npy_key}")
+            chunk = 256
+            use_stride = arr.ndim >= 3 and arr.shape[1] >= 16 and arr.shape[2] >= 16
+            axes = tuple(range(1, arr.ndim))
+            for s in range(0, n, chunk):
+                e = min(n, s + chunk)
+                block = arr[s:e]
+                if use_stride:
+                    fast_nz = np.any(block[:, ::16, ::16], axis=axes)
+                    for rel in np.flatnonzero(~fast_nz):
+                        if not bool(np.any(block[int(rel)])):
+                            raise ValueError(f"All-zero frame detected in {npy_key} at row {s + int(rel)}")
+                else:
+                    nz = np.any(block, axis=axes)
+                    if not bool(np.all(nz)):
+                        bad = int(np.flatnonzero(~nz)[0])
+                        raise ValueError(f"All-zero frame detected in {npy_key} at row {s + bad}")
 
 
 def plan(root, temperature, distilled):

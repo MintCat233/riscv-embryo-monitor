@@ -31,17 +31,41 @@ from models import StagePrototypeBank
 from thermal_models import BaseThermalBranch, UncertaintyBandModel
 
 
-def roc_auc_numpy(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    """Exact Mann-Whitney U ROC-AUC with tie averaging (pure NumPy)."""
+def roc_auc_checked(y_true: np.ndarray, y_score: np.ndarray) -> dict:
+    """
+    Exact Mann-Whitney U ROC-AUC with tie averaging and strict finite/class checks.
+    Never silently drops NaN/Inf scores or returns a fabricated 0.5 on single-class inputs.
+    """
     y_true = np.asarray(y_true, dtype=np.int64)
     y_score = np.asarray(y_score, dtype=np.float64)
+    n_raw = int(len(y_score))
     valid = np.isfinite(y_score)
-    y_true = y_true[valid]
-    y_score = y_score[valid]
+    n_finite = int(valid.sum())
+    n_nonfinite = n_raw - n_finite
+    if n_raw == 0 or n_nonfinite > 0:
+        return {
+            "auc": None,
+            "n_raw": n_raw,
+            "n_finite": n_finite,
+            "n_nonfinite": n_nonfinite,
+            "n_pos": int((y_true == 1).sum()),
+            "n_neg": int((y_true == 0).sum()),
+            "evaluable": False,
+            "reason": "nonfinite_scores" if n_nonfinite > 0 else "empty_input",
+        }
     n_pos = int((y_true == 1).sum())
     n_neg = int((y_true == 0).sum())
     if n_pos == 0 or n_neg == 0:
-        return 0.5
+        return {
+            "auc": None,
+            "n_raw": n_raw,
+            "n_finite": n_finite,
+            "n_nonfinite": 0,
+            "n_pos": n_pos,
+            "n_neg": n_neg,
+            "evaluable": False,
+            "reason": "single_class",
+        }
     order = np.argsort(y_score, kind="mergesort")
     s_sorted = y_score[order]
     y_sorted = y_true[order]
@@ -54,7 +78,22 @@ def roc_auc_numpy(y_true: np.ndarray, y_score: np.ndarray) -> float:
             j += 1
         ranks[i:j] = 0.5 * (i + 1 + j)
         i = j
-    return float((ranks[y_sorted == 1].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+    auc = float((ranks[y_sorted == 1].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+    return {
+        "auc": auc,
+        "n_raw": n_raw,
+        "n_finite": n_finite,
+        "n_nonfinite": 0,
+        "n_pos": n_pos,
+        "n_neg": n_neg,
+        "evaluable": True,
+        "reason": None,
+    }
+
+
+def roc_auc_numpy(y_true: np.ndarray, y_score: np.ndarray) -> Optional[float]:
+    """Exact Mann-Whitney U ROC-AUC; returns None if any score is non-finite or only one class exists."""
+    return roc_auc_checked(y_true, y_score)["auc"]
 
 
 def pearson_numpy(x: np.ndarray, y: np.ndarray) -> float:
@@ -116,7 +155,9 @@ def predict_ensemble_sequence(
     Returns:
       stage_pred: [L] float32 (ensemble mean s_vis)
       stage_aux:  [L] float32 (ensemble mean auxiliary per-frame s_vis)
-      state_norm: [L, H] float32 (L2-normalized ensemble mean state z_t)
+      state_norm: [L, H] float32 for single-head models, or [L, K, H] float32 for K>1 ensembles
+                  (preserving each head's own hidden coordinate basis so downstream prototype
+                  scoring is invariant to independent hidden-unit permutations!).
     """
     L = len(feat_in)
     x = torch.from_numpy(feat_in[None, :, :]).to(device)
@@ -129,13 +170,16 @@ def predict_ensemble_sequence(
         out = m(x, temp_c=t_tensor, t_elapsed=te_tensor)
         preds.append(out["stage_seq"].squeeze(0).detach().cpu().numpy())
         auxs.append(out["stage_frame_aux"].squeeze(0).detach().cpu().numpy())
-        states.append(out["state_norm"].squeeze(0).detach().cpu().numpy())
+        st = out["state_norm"].squeeze(0).detach().cpu().numpy().astype(np.float32)
+        st_n = np.maximum(np.linalg.norm(st, axis=-1, keepdims=True), 1e-6)
+        states.append((st / st_n).astype(np.float32))
 
     stage_pred = np.mean(preds, axis=0).astype(np.float32)
     stage_aux = np.mean(auxs, axis=0).astype(np.float32)
-    state_mean = np.mean(states, axis=0).astype(np.float32)
-    norms = np.maximum(np.linalg.norm(state_mean, axis=-1, keepdims=True), 1e-6)
-    state_norm = (state_mean / norms).astype(np.float32)
+    if len(states) == 1:
+        state_norm = states[0]
+    else:
+        state_norm = np.stack(states, axis=1).astype(np.float32)  # [L, K, H]
     return stage_pred, stage_aux, state_norm
 
 
@@ -462,6 +506,179 @@ def evaluate_anomaly_stress_suite(
             compare_branches.append(bname)
 
     suite_results: Dict[str, dict] = {}
+
+    def _safe_auc(y_arr, s_arr, nonfinite_counter):
+        st = roc_auc_checked(y_arr, s_arr)
+        nonfinite_counter[0] += st["n_nonfinite"]
+        return round(st["auc"], 4) if st["evaluable"] and st["auc"] is not None else None
+
+    def _eval_branch_on_masks(bname, branch, b_rule, abn_outputs, meta_list, masks_override=None):
+        tau_raw_val = float(b_rule["tau_raw_val_p95_h"])
+        tau_dual_val = float(b_rule["tau_dual_val_p95"])
+
+        fy_raw, fs_raw, ey_raw, es_raw = [], [], [], []
+        fy_z, fs_z, ey_z, es_z = [], [], [], []
+        fy_slope, fs_slope = [], []
+        fy_proto, fs_proto, ey_proto, es_proto = [], [], [], []
+        fy_dual, fs_dual, ey_dual, es_dual = [], [], [], []
+
+        per_emb_records = []
+        n_total_post_frames = 0
+        n_valid_post_frames = 0
+        n_excluded_post_frames = 0
+
+        for idx_e, (e, (pn, zn), (pa, za), (rep_temp, oidx, ohpf)) in enumerate(
+            zip(test_embs, norm_outputs, abn_outputs, meta_list)
+        ):
+            s_env_norm = branch.predict_stage(e["temp_c"], e["t_elapsed"], e["hpf_init"])
+            s_env_abn = scenario_clock(e, branch, rep_temp, oidx)
+            r_env_norm = branch.predict_rate(e["temp_c"])
+            r_env_abn = branch.predict_rate(rep_temp)
+
+            post_base = (e["t_hpf"] >= warmup_hpf) & (np.arange(e["L"]) >= oidx)
+            n_total_post_frames += int(post_base.sum())
+            if masks_override is not None:
+                full_valid = masks_override[idx_e]
+            else:
+                full_valid = (e["t_hpf"] >= warmup_hpf) & (s_env_norm <= max_s_env)
+            post_valid = full_valid & (np.arange(e["L"]) >= oidx)
+            n_valid_post_frames += int(post_valid.sum())
+            n_excluded_post_frames += int(post_base.sum()) - int(post_valid.sum())
+            if int(post_valid.sum()) < max(4, min_consec):
+                continue
+
+            # Compute full post-warmup trajectory scores (NEVER slice away pre-onset alarms!)
+            sc_raw_n_full = np.abs(pn[full_valid] - s_env_norm[full_valid])
+            sc_raw_a_full = np.abs(pa[full_valid] - s_env_abn[full_valid])
+            sig_n_full = uncertainty_model.predict_sigma(e["temp_c"], s_env_norm[full_valid])
+            sig_a_full = uncertainty_model.predict_sigma(rep_temp, s_env_abn[full_valid])
+            before = np.flatnonzero(full_valid) < oidx
+            sig_a_full[before] = sig_n_full[before]
+            sc_z_n_full = sc_raw_n_full / np.maximum(sig_n_full, 1e-4)
+            sc_z_a_full = sc_raw_a_full / np.maximum(sig_a_full, 1e-4)
+            pr_n_full = proto_bank.score(zn[full_valid], s_env_norm[full_valid])
+            pr_a_full = proto_bank.score(za[full_valid], s_env_abn[full_valid])
+            pr_scale = max(proto_bank.global_p95, 1e-3)
+            dual_n_full = np.maximum(sc_z_n_full / 2.5, pr_n_full / pr_scale)
+            dual_a_full = np.maximum(sc_z_a_full / 2.5, pr_a_full / pr_scale)
+
+            # Post-onset slice strictly for post-onset ROC-AUC
+            post_in_full = post_valid[full_valid]
+            sc_raw_n = sc_raw_n_full[post_in_full]
+            sc_raw_a = sc_raw_a_full[post_in_full]
+            sc_z_n = sc_z_n_full[post_in_full]
+            sc_z_a = sc_z_a_full[post_in_full]
+            sl_n = np.abs(compute_sliding_slope(pn, e["t_elapsed"])[post_valid] - r_env_norm)
+            sl_a = np.abs(compute_sliding_slope(pa, e["t_elapsed"])[post_valid] - r_env_abn)
+            pr_n = pr_n_full[post_in_full]
+            pr_a = pr_a_full[post_in_full]
+            dual_n = dual_n_full[post_in_full]
+            dual_a = dual_a_full[post_in_full]
+
+            n_v = len(sc_raw_n)
+            zeros = np.zeros(n_v, dtype=np.int64)
+            ones = np.ones(n_v, dtype=np.int64)
+
+            fy_raw.extend([zeros, ones]); fs_raw.extend([sc_raw_n, sc_raw_a])
+            fy_z.extend([zeros, ones]); fs_z.extend([sc_z_n, sc_z_a])
+            fy_slope.extend([zeros, ones]); fs_slope.extend([sl_n, sl_a])
+            fy_proto.extend([zeros, ones]); fs_proto.extend([pr_n, pr_a])
+            fy_dual.extend([zeros, ones]); fs_dual.extend([dual_n, dual_a])
+
+            ey_raw.extend([0, 1]); es_raw.extend([float(sc_raw_n.max()), float(sc_raw_a.max())])
+            ey_z.extend([0, 1]); es_z.extend([float(sc_z_n.max()), float(sc_z_a.max())])
+            ey_proto.extend([0, 1]); es_proto.extend([float(pr_n.max()), float(pr_a.max())])
+            ey_dual.extend([0, 1]); es_dual.extend([float(dual_n.max()), float(dual_a.max())])
+
+            # Pass FULL post-warmup trajectory to alarm replay so pre-onset early alarms are NEVER dropped!
+            per_emb_records.append((e["t_hpf"][full_valid], ohpf, sc_raw_n_full, sc_raw_a_full, dual_n_full, dual_a_full))
+
+        if not per_emb_records:
+            return {
+                "n_embryos": 0,
+                "n_total_post_frames": n_total_post_frames,
+                "n_valid_post_frames": n_valid_post_frames,
+                "n_excluded_post_frames": n_excluded_post_frames,
+            }
+
+        def _classify_pair(sc_n, sc_a, t_full, ohpf, tau):
+            n_idx = _first_consec_trigger_idx(sc_n > tau, min_run=min_consec)
+            a_idx = _first_consec_trigger_idx(sc_a > tau, min_run=min_consec)
+            n_far = n_idx is not None
+            if a_idx is None:
+                return n_far, False, False, None
+            alarm_hpf = float(t_full[a_idx])
+            if alarm_hpf < ohpf:
+                return n_far, True, False, None
+            return n_far, False, True, alarm_hpf - ohpf
+
+        far_2h_embs, pre_2h_embs, det_2h, dly_2h = 0, 0, 0, []
+        far_val_raw_embs, pre_val_raw_embs, det_val_raw, dly_val_raw = 0, 0, 0, []
+        far_val_dual_embs, pre_val_dual_embs, det_val_dual, dly_val_dual = 0, 0, 0, []
+
+        for t_full, ohpf, sc_raw_n, sc_raw_a, dual_n, dual_a in per_emb_records:
+            nf, pf, cd, dl = _classify_pair(sc_raw_n, sc_raw_a, t_full, ohpf, fixed_tau_h)
+            if nf: far_2h_embs += 1
+            if pf: pre_2h_embs += 1
+            if cd: det_2h += 1; dly_2h.append(dl)
+
+            nf, pf, cd, dl = _classify_pair(sc_raw_n, sc_raw_a, t_full, ohpf, tau_raw_val)
+            if nf: far_val_raw_embs += 1
+            if pf: pre_val_raw_embs += 1
+            if cd: det_val_raw += 1; dly_val_raw.append(dl)
+
+            nf, pf, cd, dl = _classify_pair(dual_n, dual_a, t_full, ohpf, tau_dual_val)
+            if nf: far_val_dual_embs += 1
+            if pf: pre_val_dual_embs += 1
+            if cd: det_val_dual += 1; dly_val_dual.append(dl)
+
+        n_e = len(per_emb_records)
+        nonfinite_cnt = [0]
+        return {
+            "n_embryos": n_e,
+            "n_total_post_frames": n_total_post_frames,
+            "n_valid_post_frames": n_valid_post_frames,
+            "n_excluded_post_frames": n_excluded_post_frames,
+            "locked_rule_warmup_hpf": warmup_hpf,
+            "locked_rule_min_consec_frames": min_consec,
+            "frame_auc_raw": _safe_auc(np.concatenate(fy_raw), np.concatenate(fs_raw), nonfinite_cnt),
+            "embryo_auc_raw": _safe_auc(np.array(ey_raw), np.array(es_raw), nonfinite_cnt),
+            "frame_auc_z_tempo": _safe_auc(np.concatenate(fy_z), np.concatenate(fs_z), nonfinite_cnt),
+            "embryo_auc_z_tempo": _safe_auc(np.array(ey_z), np.array(es_z), nonfinite_cnt),
+            "frame_auc_slope": _safe_auc(np.concatenate(fy_slope), np.concatenate(fs_slope), nonfinite_cnt),
+            "frame_auc_proto_track2": _safe_auc(np.concatenate(fy_proto), np.concatenate(fs_proto), nonfinite_cnt),
+            "embryo_auc_proto_track2": _safe_auc(np.array(ey_proto), np.array(es_proto), nonfinite_cnt),
+            "frame_auc_dual_track": _safe_auc(np.concatenate(fy_dual), np.concatenate(fs_dual), nonfinite_cnt),
+            "embryo_auc_dual_track": _safe_auc(np.array(ey_dual), np.array(es_dual), nonfinite_cnt),
+            "n_nonfinite_scores": nonfinite_cnt[0],
+            "normal_embryo_far_consec_fixed_2h_pct": round(100.0 * far_2h_embs / max(n_e, 1), 2),
+            "pre_onset_false_alarm_fixed_2h_pct": round(100.0 * pre_2h_embs / max(n_e, 1), 2),
+            "post_onset_clean_recall_fixed_2h_pct": round(100.0 * det_2h / max(n_e, 1), 2),
+            "any_alarm_fixed_2h_pct": round(100.0 * (pre_2h_embs + det_2h) / max(n_e, 1), 2),
+            "mean_delay_consec_fixed_2h_h": round(float(np.mean(dly_2h)), 3) if dly_2h else None,
+            "val_locked_tau_raw_p95_h": tau_raw_val,
+            "normal_embryo_far_val_locked_raw_pct": round(100.0 * far_val_raw_embs / max(n_e, 1), 2),
+            "pre_onset_false_alarm_val_locked_raw_pct": round(100.0 * pre_val_raw_embs / max(n_e, 1), 2),
+            "post_onset_clean_recall_val_locked_raw_pct": round(100.0 * det_val_raw / max(n_e, 1), 2),
+            "any_alarm_val_locked_raw_pct": round(100.0 * (pre_val_raw_embs + det_val_raw) / max(n_e, 1), 2),
+            "mean_delay_val_locked_raw_h": round(float(np.mean(dly_val_raw)), 3) if dly_val_raw else None,
+            "val_locked_tau_dual_p95": tau_dual_val,
+            "normal_embryo_far_val_locked_dual_pct": round(100.0 * far_val_dual_embs / max(n_e, 1), 2),
+            "pre_onset_false_alarm_val_locked_dual_pct": round(100.0 * pre_val_dual_embs / max(n_e, 1), 2),
+            "post_onset_clean_recall_val_locked_dual_pct": round(100.0 * det_val_dual / max(n_e, 1), 2),
+            "any_alarm_val_locked_dual_pct": round(100.0 * (pre_val_dual_embs + det_val_dual) / max(n_e, 1), 2),
+            "dual_mean_delay_val_locked_h": round(float(np.mean(dly_val_dual)), 3) if dly_val_dual else None,
+        }
+
+    # Precompute intersection mask across all compare_branches per test embryo (common observation interval)
+    shared_full_masks = []
+    for e in test_embs:
+        m_shared = e["t_hpf"] >= warmup_hpf
+        for bname in compare_branches:
+            s_env_b = thermal_branches[bname].predict_stage(e["temp_c"], e["t_elapsed"], e["hpf_init"])
+            m_shared = m_shared & (s_env_b <= max_s_env)
+        shared_full_masks.append(m_shared)
+
     for atype in STRESS_TEST_TYPES:
         abn_outputs = []
         meta_list = []
@@ -477,144 +694,11 @@ def evaluate_anomaly_stress_suite(
         for bname in compare_branches:
             branch = thermal_branches[bname]
             b_rule = locked_alert_rules["per_branch"][bname]
-            tau_raw_val = float(b_rule["tau_raw_val_p95_h"])
-            tau_dual_val = float(b_rule["tau_dual_val_p95"])
-
-            fy_raw, fs_raw, ey_raw, es_raw = [], [], [], []
-            fy_z, fs_z, ey_z, es_z = [], [], [], []
-            fy_slope, fs_slope = [], []
-            fy_proto, fs_proto, ey_proto, es_proto = [], [], [], []
-            fy_dual, fs_dual, ey_dual, es_dual = [], [], [], []
-
-            per_emb_records = []
-
-            for e, (pn, zn), (pa, za), (rep_temp, oidx, ohpf) in zip(test_embs, norm_outputs, abn_outputs, meta_list):
-                s_env_norm = branch.predict_stage(e["temp_c"], e["t_elapsed"], e["hpf_init"])
-                s_env_abn = scenario_clock(e, branch, rep_temp, oidx)
-                r_env_norm = branch.predict_rate(e["temp_c"])
-                r_env_abn = branch.predict_rate(rep_temp)
-
-                full_valid = (e["t_hpf"] >= warmup_hpf) & (s_env_norm <= max_s_env)
-                post_valid = full_valid & (np.arange(e["L"]) >= oidx)
-                if int(post_valid.sum()) < max(4, min_consec):
-                    continue
-
-                # Compute full post-warmup trajectory scores (NEVER slice away pre-onset alarms!)
-                sc_raw_n_full = np.abs(pn[full_valid] - s_env_norm[full_valid])
-                sc_raw_a_full = np.abs(pa[full_valid] - s_env_abn[full_valid])
-                sig_n_full = uncertainty_model.predict_sigma(e["temp_c"], s_env_norm[full_valid])
-                sig_a_full = uncertainty_model.predict_sigma(rep_temp, s_env_abn[full_valid])
-                before = np.flatnonzero(full_valid) < oidx
-                sig_a_full[before] = sig_n_full[before]
-                sc_z_n_full = sc_raw_n_full / np.maximum(sig_n_full, 1e-4)
-                sc_z_a_full = sc_raw_a_full / np.maximum(sig_a_full, 1e-4)
-                pr_n_full = proto_bank.score(zn[full_valid], s_env_norm[full_valid])
-                pr_a_full = proto_bank.score(za[full_valid], s_env_abn[full_valid])
-                pr_scale = max(proto_bank.global_p95, 1e-3)
-                dual_n_full = np.maximum(sc_z_n_full / 2.5, pr_n_full / pr_scale)
-                dual_a_full = np.maximum(sc_z_a_full / 2.5, pr_a_full / pr_scale)
-
-                # Post-onset slice strictly for post-onset ROC-AUC
-                post_in_full = post_valid[full_valid]
-                sc_raw_n = sc_raw_n_full[post_in_full]
-                sc_raw_a = sc_raw_a_full[post_in_full]
-                sc_z_n = sc_z_n_full[post_in_full]
-                sc_z_a = sc_z_a_full[post_in_full]
-                sl_n = np.abs(compute_sliding_slope(pn, e["t_elapsed"])[post_valid] - r_env_norm)
-                sl_a = np.abs(compute_sliding_slope(pa, e["t_elapsed"])[post_valid] - r_env_abn)
-                pr_n = pr_n_full[post_in_full]
-                pr_a = pr_a_full[post_in_full]
-                dual_n = dual_n_full[post_in_full]
-                dual_a = dual_a_full[post_in_full]
-
-                n_v = len(sc_raw_n)
-                zeros = np.zeros(n_v, dtype=np.int64)
-                ones = np.ones(n_v, dtype=np.int64)
-
-                fy_raw.extend([zeros, ones]); fs_raw.extend([sc_raw_n, sc_raw_a])
-                fy_z.extend([zeros, ones]); fs_z.extend([sc_z_n, sc_z_a])
-                fy_slope.extend([zeros, ones]); fs_slope.extend([sl_n, sl_a])
-                fy_proto.extend([zeros, ones]); fs_proto.extend([pr_n, pr_a])
-                fy_dual.extend([zeros, ones]); fs_dual.extend([dual_n, dual_a])
-
-                ey_raw.extend([0, 1]); es_raw.extend([float(sc_raw_n.max()), float(sc_raw_a.max())])
-                ey_z.extend([0, 1]); es_z.extend([float(sc_z_n.max()), float(sc_z_a.max())])
-                ey_proto.extend([0, 1]); es_proto.extend([float(pr_n.max()), float(pr_a.max())])
-                ey_dual.extend([0, 1]); es_dual.extend([float(dual_n.max()), float(dual_a.max())])
-
-                # Pass FULL post-warmup trajectory to alarm replay so pre-onset early alarms are NEVER dropped!
-                per_emb_records.append((e["t_hpf"][full_valid], ohpf, sc_raw_n_full, sc_raw_a_full, dual_n_full, dual_a_full))
-
-            if not per_emb_records:
-                scenario_res[bname] = {"n_embryos": 0}
-                continue
-
-            # Replay BOTH normal and abnormal FULL post-warmup trajectories under the EXACT SAME
-            # full-precision validation-locked rule (min_consec consecutive frames after warmup_hpf).
-            # Explicitly separate pre-onset early false alarms (alarm_hpf < ohpf) from clean post-onset detections!
-            def _classify_pair(sc_n, sc_a, t_full, ohpf, tau):
-                n_idx = _first_consec_trigger_idx(sc_n > tau, min_run=min_consec)
-                a_idx = _first_consec_trigger_idx(sc_a > tau, min_run=min_consec)
-                n_far = n_idx is not None
-                if a_idx is None:
-                    return n_far, False, False, None
-                alarm_hpf = float(t_full[a_idx])
-                if alarm_hpf < ohpf:
-                    return n_far, True, False, None
-                return n_far, False, True, alarm_hpf - ohpf
-
-            far_2h_embs, pre_2h_embs, det_2h, dly_2h = 0, 0, 0, []
-            far_val_raw_embs, pre_val_raw_embs, det_val_raw, dly_val_raw = 0, 0, 0, []
-            far_val_dual_embs, pre_val_dual_embs, det_val_dual, dly_val_dual = 0, 0, 0, []
-
-            for t_full, ohpf, sc_raw_n, sc_raw_a, dual_n, dual_a in per_emb_records:
-                nf, pf, cd, dl = _classify_pair(sc_raw_n, sc_raw_a, t_full, ohpf, fixed_tau_h)
-                if nf: far_2h_embs += 1
-                if pf: pre_2h_embs += 1
-                if cd: det_2h += 1; dly_2h.append(dl)
-
-                nf, pf, cd, dl = _classify_pair(sc_raw_n, sc_raw_a, t_full, ohpf, tau_raw_val)
-                if nf: far_val_raw_embs += 1
-                if pf: pre_val_raw_embs += 1
-                if cd: det_val_raw += 1; dly_val_raw.append(dl)
-
-                nf, pf, cd, dl = _classify_pair(dual_n, dual_a, t_full, ohpf, tau_dual_val)
-                if nf: far_val_dual_embs += 1
-                if pf: pre_val_dual_embs += 1
-                if cd: det_val_dual += 1; dly_val_dual.append(dl)
-
-            n_e = len(per_emb_records)
-            scenario_res[bname] = {
-                "n_embryos": n_e,
-                "locked_rule_warmup_hpf": warmup_hpf,
-                "locked_rule_min_consec_frames": min_consec,
-                "frame_auc_raw": round(roc_auc_numpy(np.concatenate(fy_raw), np.concatenate(fs_raw)), 4),
-                "embryo_auc_raw": round(roc_auc_numpy(np.array(ey_raw), np.array(es_raw)), 4),
-                "frame_auc_z_tempo": round(roc_auc_numpy(np.concatenate(fy_z), np.concatenate(fs_z)), 4),
-                "embryo_auc_z_tempo": round(roc_auc_numpy(np.array(ey_z), np.array(es_z)), 4),
-                "frame_auc_slope": round(roc_auc_numpy(np.concatenate(fy_slope), np.concatenate(fs_slope)), 4),
-                "frame_auc_proto_track2": round(roc_auc_numpy(np.concatenate(fy_proto), np.concatenate(fs_proto)), 4),
-                "embryo_auc_proto_track2": round(roc_auc_numpy(np.array(ey_proto), np.array(es_proto)), 4),
-                "frame_auc_dual_track": round(roc_auc_numpy(np.concatenate(fy_dual), np.concatenate(fs_dual)), 4),
-                "embryo_auc_dual_track": round(roc_auc_numpy(np.array(ey_dual), np.array(es_dual)), 4),
-                "normal_embryo_far_consec_fixed_2h_pct": round(100.0 * far_2h_embs / max(n_e, 1), 2),
-                "pre_onset_false_alarm_fixed_2h_pct": round(100.0 * pre_2h_embs / max(n_e, 1), 2),
-                "post_onset_clean_recall_fixed_2h_pct": round(100.0 * det_2h / max(n_e, 1), 2),
-                "any_alarm_fixed_2h_pct": round(100.0 * (pre_2h_embs + det_2h) / max(n_e, 1), 2),
-                "mean_delay_consec_fixed_2h_h": round(float(np.mean(dly_2h)), 3) if dly_2h else None,
-                "val_locked_tau_raw_p95_h": tau_raw_val,
-                "normal_embryo_far_val_locked_raw_pct": round(100.0 * far_val_raw_embs / max(n_e, 1), 2),
-                "pre_onset_false_alarm_val_locked_raw_pct": round(100.0 * pre_val_raw_embs / max(n_e, 1), 2),
-                "post_onset_clean_recall_val_locked_raw_pct": round(100.0 * det_val_raw / max(n_e, 1), 2),
-                "any_alarm_val_locked_raw_pct": round(100.0 * (pre_val_raw_embs + det_val_raw) / max(n_e, 1), 2),
-                "mean_delay_val_locked_raw_h": round(float(np.mean(dly_val_raw)), 3) if dly_val_raw else None,
-                "val_locked_tau_dual_p95": tau_dual_val,
-                "normal_embryo_far_val_locked_dual_pct": round(100.0 * far_val_dual_embs / max(n_e, 1), 2),
-                "pre_onset_false_alarm_val_locked_dual_pct": round(100.0 * pre_val_dual_embs / max(n_e, 1), 2),
-                "post_onset_clean_recall_val_locked_dual_pct": round(100.0 * det_val_dual / max(n_e, 1), 2),
-                "any_alarm_val_locked_dual_pct": round(100.0 * (pre_val_dual_embs + det_val_dual) / max(n_e, 1), 2),
-                "dual_mean_delay_val_locked_h": round(float(np.mean(dly_val_dual)), 3) if dly_val_dual else None,
-            }
+            res_b = _eval_branch_on_masks(bname, branch, b_rule, abn_outputs, meta_list, masks_override=None)
+            res_b["common_interval"] = _eval_branch_on_masks(
+                bname, branch, b_rule, abn_outputs, meta_list, masks_override=shared_full_masks
+            )
+            scenario_res[bname] = res_b
 
         suite_results[atype] = scenario_res
     return suite_results
