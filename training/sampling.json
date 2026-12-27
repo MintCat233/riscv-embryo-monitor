@@ -1,0 +1,18 @@
+{
+  "config": {
+    "frames": 4,
+    "horizon_minutes": 120,
+    "sampling": "recent_dense",
+    "max_compare_frames": 16,
+    "sampling_tolerance_seconds": 180,
+    "nominal_interval_seconds": 300,
+    "train_dates": [
+      "210519",
+      "210529"
+    ],
+    "validation_dates": [
+      "210531"
+    ],
+    "calibration_dates": []
+  }
+}
